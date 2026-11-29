@@ -133,3 +133,10 @@ def test_partial_with_the_wrong_script_keeps_the_language_but_no_text():
     hyp = transcribe_partial(asr, "audio", ("ko", "en"), locked=None)
 
     assert hyp.language == "ko" and hyp.text == ""
+
+
+def test_partial_is_abandoned_after_the_encoder_when_a_final_waits():
+    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO})
+
+    assert transcribe_partial(asr, "audio", ("ko", "en"), locked="ko", abandon=lambda: True) is None
+    assert asr.encodes == 1 and asr.decodes == []

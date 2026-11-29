@@ -58,39 +58,39 @@ class Engine:
 
 
 class FinalJob:
-    """A final decode whose result is emitted once the utterance is committed.
+    """A final decode, emitted piece by piece once the utterance is committed.
 
     A speculative final starts at 300 ms of silence; if speech resumes before
     the cut it is cancelled, otherwise the cut commits it.
     """
 
     def __init__(self, compute, emit):
-        self._compute, self._emit = compute, emit
+        self._compute, self._emit = compute, emit  # compute() yields one list of messages per piece
         self._lock = threading.Lock()
-        self._messages = None
+        self._messages: list[dict] = []
         self._committed = self.cancelled = False
 
     def __call__(self):  # GPU worker thread
         if self.cancelled:
             return
-        messages = self._compute()
-        with self._lock:
-            self._messages = messages
-            ready = self._committed and not self.cancelled
-        self._flush(ready)
+        for batch in self._compute():  # lazy: each step decodes one piece
+            with self._lock:
+                if self.cancelled:
+                    return
+                self._messages += batch
+                self._send(batch if self._committed else [])
 
     def commit(self):  # event loop thread
         with self._lock:
             self._committed = True
-            ready = self._messages is not None and not self.cancelled
-        self._flush(ready)
+            self._send([] if self.cancelled else self._messages)
 
     def cancel(self):
         with self._lock:
             self.cancelled = True
 
-    def _flush(self, ready: bool):
-        for message in self._messages if ready else ():
+    def _send(self, messages):
+        for message in messages:
             self._emit(message)
 
 
@@ -168,7 +168,8 @@ class AudioStream:
                 (state.final or self._submit_final(state, utterance)).commit()
 
     def _submit_final(self, state: _Utterance, utterance: Utterance) -> FinalJob:
-        state.final = FinalJob(lambda: self._final_messages(state, utterance), self._emit)
+        queued = _now()
+        state.final = FinalJob(lambda: self._final_messages(state, utterance, queued), self._emit)
         self._engine.worker.submit_final(self._guarded(state.final))
         return state.final
 
@@ -198,7 +199,10 @@ class AudioStream:
             return  # stale: the final is already on its way
         started = _now()
         audio = peak_normalise(audio)
-        hyp = transcribe_partial(self._engine.asr, audio, self._hello.languages, state.language)
+        hyp = transcribe_partial(self._engine.asr, audio, self._hello.languages, state.language,
+                                 abandon=lambda: state.final is not None or self._engine.worker.has_finals())
+        if hyp is None:
+            return
         state.language = hyp.language
         if state.final is None and not hallucination(hyp.text, hyp.tokens, seconds, hyp.avg_logprob,
                                                       hyp.no_speech_prob):
@@ -208,17 +212,18 @@ class AudioStream:
             self._emit(segment_message(state.seg_id, speaker, role, hyp.language, hyp.text, False))
         self._partial_cost = _now() - started
 
-    def _final_messages(self, state: _Utterance, utterance: Utterance) -> list[dict]:
-        messages = []
+    def _final_messages(self, state: _Utterance, utterance: Utterance, queued: float):
+        """Yield the messages of each piece as soon as it is decoded."""
+        log.debug("final %s: waited %.2f s", state.seg_id, _now() - queued)
         for i, piece in enumerate(self._pieces(utterance)):
             seg_id = state.seg_id if i == 0 else self._engine.next_id()
             segment, merges = self._final_piece(seg_id, piece)
-            messages += [{"type": "speakers", "merge": merges}] if merges else []
+            messages = [{"type": "speakers", "merge": merges}] if merges else []
             if segment:
                 messages.append(segment)
             elif i == 0 and state.partial_shown:
                 messages.append({"type": "drop", "id": seg_id})
-        return messages
+            yield messages
 
     def _pieces(self, utterance: Utterance) -> list[_Piece]:
         audio = peak_normalise(utterance.audio)
@@ -240,6 +245,7 @@ class AudioStream:
                                       self._hello.languages, prior)
         reason = "script" if hyp is None else hallucination(
             hyp.text, hyp.tokens, piece.speech_seconds, hyp.avg_logprob, hyp.no_speech_prob)
+        log.debug("piece %s: %.2f s of speech, speaker %s", seg_id, piece.speech_seconds, speaker)
         if reason:
             log.info("dropped segment %s (%s): %r", seg_id, reason, hyp and hyp.text)
             return None, merges

@@ -9,7 +9,7 @@ import pytest
 from nunchi_ears import pipeline as pipeline_module
 from nunchi_ears.asr import Hypothesis
 from nunchi_ears.diarize import Turn
-from nunchi_ears.pipeline import Engine, peak_normalise
+from nunchi_ears.pipeline import Engine, FinalJob, peak_normalise
 from nunchi_ears.protocol import Hello
 
 RATE = 48000
@@ -303,3 +303,61 @@ def test_peak_normalise_leaves_silence_alone():
 
     assert np.array_equal(peak_normalise(silent), silent)
     assert len(peak_normalise(np.zeros(0, np.float32))) == 0
+
+
+class Pieces:
+    """A FinalJob compute function that records how many pieces were decoded."""
+
+    def __init__(self, job_ref=None, cancel_after=None):
+        self.decoded = 0
+        self.job_ref, self.cancel_after = job_ref, cancel_after
+
+    def __call__(self):
+        for i in range(3):
+            self.decoded += 1
+            if self.cancel_after == i:
+                self.job_ref[0].cancel()
+            yield [{"piece": i}]
+
+
+def test_final_job_holds_messages_until_commit():
+    sent, pieces = [], Pieces()
+    job = FinalJob(pieces, sent.append)
+
+    job()
+    assert sent == [] and pieces.decoded == 3
+    job.commit()
+
+    assert sent == [{"piece": 0}, {"piece": 1}, {"piece": 2}]
+
+
+def test_committed_final_job_emits_each_piece_as_it_is_decoded():
+    sent = []
+    job = FinalJob(lambda: ([{"piece": i}] for i in range(2) if not sent.append(("decoding", i))), sent.append)
+    job.commit()
+
+    job()
+
+    assert sent == [("decoding", 0), {"piece": 0}, ("decoding", 1), {"piece": 1}]
+
+
+def test_cancelled_final_job_never_decodes_or_emits():
+    sent, pieces = [], Pieces()
+    job = FinalJob(pieces, sent.append)
+
+    job.cancel()
+    job()
+    job.commit()
+
+    assert (sent, pieces.decoded) == ([], 0)
+
+
+def test_final_job_cancelled_mid_way_stops_decoding():
+    sent, ref = [], []
+    pieces = Pieces(ref, cancel_after=0)
+    ref.append(FinalJob(pieces, sent.append))
+
+    ref[0]()
+    ref[0].commit()
+
+    assert (sent, pieces.decoded) == ([], 1)

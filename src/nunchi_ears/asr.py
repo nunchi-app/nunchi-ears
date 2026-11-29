@@ -1,5 +1,6 @@
 """Whisper decoding: one encoder pass, restricted language choice, dual decode (§8.5)."""
 
+import logging
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -11,6 +12,8 @@ from mlx_whisper.tokenizer import get_tokenizer
 
 from .filters import script_ok
 from .models import WHISPER_REPO
+
+log = logging.getLogger(__name__)
 
 SURE = 0.8  # below this top language probability, decode both candidates
 SHORT_S = 1.0  # ... and always for speech shorter than this
@@ -59,6 +62,7 @@ def decode_with_fallback(asr, features, language: str) -> Hypothesis:
     hyp = asr.decode(features, language, 0.0)
     if (hyp.compression_ratio > 2.4 or hyp.avg_logprob < -1.0) and hyp.no_speech_prob <= 0.6:
         hyp = asr.decode(features, language, RETRY_TEMPERATURE)
+    log.debug("decoded %s: logprob %.2f no-speech %.2f %r", language, hyp.avg_logprob, hyp.no_speech_prob, hyp.text)
     return hyp
 
 
@@ -72,6 +76,7 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     """Final decode. Returns (hypothesis or None, probability of its language)."""
     features = asr.encode(audio)
     probs = _mix(asr.language_probs(features, languages), prior)
+    log.debug("%.2f s of speech, language probabilities %s", speech_seconds, probs)
     ranked = sorted(languages, key=probs.get, reverse=True)[:2]
     candidates = (decode_with_fallback(asr, features, lang) for lang in ranked)
     valid = (h for h in candidates if script_ok(h.text, h.language))
@@ -82,9 +87,14 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     return best, (probs[best.language] if best else 0.0)
 
 
-def transcribe_partial(asr, audio, languages, locked: str | None) -> Hypothesis:
-    """Cheap live decode in the locked language (detected on the first partial)."""
+def transcribe_partial(asr, audio, languages, locked: str | None, abandon=lambda: False) -> Hypothesis | None:
+    """Cheap live decode in the locked language (detected on the first partial).
+
+    Returns None when `abandon()` turns true during the encoder pass (a final is waiting).
+    """
     features = asr.encode(audio)
+    if abandon():
+        return None
     if locked is None:
         probs = asr.language_probs(features, languages)
         locked = max(languages, key=probs.get)
