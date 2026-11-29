@@ -189,7 +189,8 @@ def test_a_score_of_exactly_0_55_joins_and_matches():
     reg.assign(A, seconds=3.0, max_speakers=5)
 
     assert reg.match(exactly(0.55)) == "1"
-    assert reg.assign(exactly(0.55), seconds=1.0, max_speakers=5)[0] == "1"
+    assert reg.assign(exactly(0.55), seconds=3.0, max_speakers=5)[0] == "1"
+    assert reg.exemplars("1") == 2  # joined and learned, not merely the best match
 
 
 def test_a_score_of_exactly_0_35_is_not_a_new_speaker():
@@ -204,7 +205,8 @@ def test_matching_two_speakers_at_exactly_0_55_merges():
     reg = SpeakerRegistry()
     reg.assign(A, seconds=3.0, max_speakers=5)
     reg.assign(B, seconds=3.0, max_speakers=5)
-    both = 0.6 * A + 0.55 * B + np.sqrt(1 - 0.6**2 - 0.55**2) * C
+    both = np.zeros(DIM)
+    both[:3] = 0.6, 0.55, np.sqrt(1 - 0.6**2 - 0.55**2)  # float64: scores exactly 0.6 and 0.55
 
     assert reg.assign(both, seconds=3.0, max_speakers=5)[1] == {"2": "1"}
 

@@ -179,3 +179,11 @@ def test_a_fresh_segmenter_is_idle_and_empty():
 
     assert (seg.active, seg.uid, seg.time, seg.speech_seconds, seg.silence_seconds) == (False, 0, 0.0, 0.0, 0.0)
     assert len(seg.audio()) == 0
+
+
+def test_speech_one_window_after_the_speculation_resumes_the_utterance():
+    pattern = "." * 5 + "#" * 30 + "." * SPECULATE_AFTER + "#" * 20 + "." * 30
+
+    events, _ = segment(from_windows(pattern))
+
+    assert kinds(events) == ["Started", "Speculated", "Resumed", "Speculated", "Ended"]
