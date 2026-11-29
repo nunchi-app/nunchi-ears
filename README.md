@@ -1,0 +1,122 @@
+# nunchi-ears
+
+Local live speech recognition for the [Nunchi](https://nunchi-app.github.io/nunchi/) translator's
+Listen mode. It runs natively on an Apple Silicon Mac (Whisper on the GPU through MLX), listens to the
+dinner table through the phone's microphone, and sends live captions and final utterances, labelled by
+speaker, to the PWA over a WebSocket. Audio never leaves the Mac and is never written to disk.
+
+## Run it
+
+Requirements: an Apple Silicon Mac, [uv](https://docs.astral.sh/uv/), and for a phone to reach the Mac,
+[cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+(`brew install cloudflared`).
+
+```sh
+uv tool install git+https://github.com/nunchi-app/nunchi-ears   # or, in a clone: uv run nunchi-ears
+nunchi-ears
+```
+
+The first run downloads the models (about 1.7 GB, see below) and creates the pairing token. Every run
+then prints:
+
+- the URL: `wss://….trycloudflare.com` when cloudflared is installed (a new one each run), otherwise
+  `ws://127.0.0.1:8765`, which the PWA cannot use (it accepts only `wss:`);
+- the token (stable across runs);
+- the pairing link `https://nunchi-app.github.io/nunchi/#ears=<wss-url>&token=<token>` and a QR code of it.
+
+Scan the QR code with the phone: the PWA opens Settings prefilled; nothing changes until you press Save.
+
+| Option | Effect |
+|---|---|
+| `--port N` | Local port (default 8765). The server always binds 127.0.0.1; the tunnel is the only way in. |
+| `--allow-origin ORIGIN` | Also accept this browser Origin (repeatable). Defaults: `https://nunchi-app.github.io`, `http://localhost:5173`, `http://localhost:4173`. |
+| `--rotate-token` | Replace the token in `~/.config/nunchi-ears/token` (mode 0600). Old pairings stop working. |
+
+Stop with Ctrl+C (the tunnel stops with it).
+
+## Models
+
+Downloaded on first run; no weights are in this repository.
+
+| Model | Use | Size | Location |
+|---|---|---|---|
+| `mlx-community/whisper-large-v3-turbo` | recognition | 1.6 GB | `~/.cache/huggingface` |
+| Silero VAD v5 (sherpa-onnx release) | voice activity | 2 MB | `~/.cache/nunchi-ears` |
+| 3D-Speaker CAM++ zh+en advanced (sherpa-onnx release) | speaker embeddings | 28 MB | `~/.cache/nunchi-ears` |
+| pyannote segmentation 3.0, sherpa-onnx's ungated copy | turn split | 6 MB | `~/.cache/nunchi-ears` |
+
+Set `NUNCHI_EARS_CACHE` to keep the ONNX models elsewhere. After the first run the server makes no
+network requests apart from the tunnel.
+
+## Protocol v1
+
+Client → server: `{"type":"hello","token":"…","sampleRate":48000,"languages":["ko","en"],"maxSpeakers":5}`
+within 5 s, then binary frames of Int16 little-endian mono PCM at `sampleRate` (at most 64 KB each),
+`{"type":"ping","t":…}` at least every 45 s, and `{"type":"bye"}` to finish.
+
+Server → client: `ready` (with the process's `session`), `segment`, `drop`, `speakers` (merges), `pong`,
+and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close. Details as in the design
+(§7), plus these clarifications:
+
+- **Guest and owner languages.** `languages` carries the family's language and the owner's. The family's
+  language is `ko` when present, otherwise the first entry; every other entry is an owner language. Only
+  the owner cluster gets `role: "owner"`.
+- **Ids** are unique for the life of the server process (the `session`), not per connection. A long
+  utterance split at a speaker change keeps its live caption's id for the first part; later parts get new
+  ids, so ids are not always in increasing order.
+- **Partials and finals** share an id. A final that is filtered out after a partial was shown sends
+  `{"type":"drop","id":…}`.
+- **Close codes**: 1008 after `auth` or `bad_request`, 1000 after `replaced`, `bye`, or a ping timeout,
+  1009 for a frame over 64 KB.
+- `bye` closes the open utterance and sends its final before the socket closes.
+- A failed hello (wrong token, bad fields, binary first) never replaces the connected client.
+
+## Pipeline (design §8)
+
+1. soxr resamples to 16 kHz; each utterance is peak-normalised to −3 dBFS.
+2. Silero v5 (512-sample windows, start 0.5 / stop 0.35) feeds a segmenter: utterances start after 0.25 s
+   of speech, end after 0.6 s of silence, are cut at 8 s, and keep 0.3 s of audio before and after.
+3. Utterances of 2 s or more go through sherpa-onnx offline diarization and are cut halfway between turns
+   of different speakers (pieces under 0.5 s are not cut off).
+4. One GPU worker runs everything: finals before partials, a newer partial replaces a queued one.
+   Partials start at 1.5 s of speech, at most every max(1 s, 2 × the last partial's cost), never while a
+   final is queued and not after 150 ms of silence; a partial still in its encoder pass when a final
+   arrives skips its decode. A speculative final starts at 300 ms of silence and is emitted at the 0.6 s
+   cut if speech has not resumed. Split utterances are emitted piece by piece.
+5. Whisper large-v3-turbo with **one encoder pass** per piece: the encoder output is reused for the
+   restricted language detection (softmax over the allowed language tokens at the start-of-transcript
+   step) and for every decode (mlx-whisper skips its encoder when given `(1500, 1280)` features).
+   Temperatures 0.0, then 0.4 for a looping or unsure decode; no conditioning on earlier text. Both
+   candidate languages are decoded when the top probability is under 0.8 or the speech is under 1 s, and
+   the better average log-probability wins. `ko` needs 60 % Hangul letters; other languages must contain
+   none. After 3 confident utterances (≥ 0.9, ≥ 2 s) a speaker's language history is mixed in at 0.15.
+   Partials lock the language detected on the first partial.
+6. The hallucination guard drops: no-speech > 0.6 with log-probability < −1.0; a blocklisted phrase
+   (시청, 구독, 좋아요, 자막, 영상, 뉴스…입니다, "thanks for watching", "subtitles by") when log-probability
+   < −0.7 or speech < 1.5 s; more than 10 Hangul syllables or 5 Latin words per second of speech;
+   repetition loops (a 1–4 token run repeated 3+ times, when collapsing removes over half the tokens);
+   and speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive).
+7. Speakers: CAM++ embeddings from 1 s of speech or more (shorter segments inherit the previous speaker
+   across a gap under 0.5 s, otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.35, ≥ 2 s and fewer
+   than `maxSpeakers`; in between, the best match without learning. Learning needs a single-speaker piece
+   of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. A segment that
+   joins two speakers (both ≥ 0.55) merges them into the older label and sends `speakers`. The owner is
+   the cluster whose confident utterances are mostly in the owner's languages.
+
+Clusters live as long as the server process (one dinner), so labels survive reconnects.
+
+## Development
+
+```sh
+uv sync
+uv run pytest                                   # fast suite, fake models
+uv run pytest -m slow -s tests/test_e2e.py      # real models: a synthesized dinner streamed in real time
+```
+
+The end-to-end test needs macOS `say` and `ffmpeg`. It prints per-utterance latency (end of speech to
+final segment), p50/p95, and peak memory. `--log-cli-level=DEBUG` shows every decode and timing.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). The models keep their own licenses and are downloaded, not
+redistributed.
