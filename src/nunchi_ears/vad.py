@@ -51,7 +51,8 @@ class SileroGate:
 class Utterance:
     audio: np.ndarray  # 16 kHz float32, pads included
     speech_seconds: float
-    end_time: float  # stream time of the end of speech, seconds
+    start_time: float  # stream time of audio[0], seconds
+    end_time: float  # stream time of the end of speech
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,11 @@ class Segmenter:
     @property
     def speech_seconds(self) -> float:
         return (self._speech_end - self._speech_start) * WINDOW / SR
+
+    @property
+    def time(self) -> float:
+        """Stream time: seconds of audio seen."""
+        return self._clock * WINDOW / SR
 
     @property
     def silence_seconds(self) -> float:
@@ -157,6 +163,6 @@ class Segmenter:
 
     def _utterance(self) -> Utterance:
         stop = min(self._speech_end + PAD, len(self._windows))
-        lag = len(self._windows) - self._speech_end  # windows since the speech ended
+        first = self._clock - len(self._windows)
         return Utterance(np.concatenate(self._windows[:stop]), self.speech_seconds,
-                         (self._clock - lag) * WINDOW / SR)
+                         first * WINDOW / SR, (first + self._speech_end) * WINDOW / SR)

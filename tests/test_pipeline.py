@@ -1,0 +1,305 @@
+"""The stream pipeline with fake models: tones stand in for voices."""
+
+import asyncio
+from collections import deque
+
+import numpy as np
+import pytest
+
+from nunchi_ears import pipeline as pipeline_module
+from nunchi_ears.asr import Hypothesis
+from nunchi_ears.diarize import Turn
+from nunchi_ears.pipeline import Engine, peak_normalise
+from nunchi_ears.protocol import Hello
+
+RATE = 48000
+SR = 16000
+AXES = np.eye(4, dtype=np.float32)
+VOICES = {  # tone Hz -> (embedding, language probabilities, text)
+    200: (AXES[0], {"ko": 0.95, "en": 0.05}, "오늘 저녁 정말 맛있었어요"),
+    440: (AXES[1], {"ko": 0.05, "en": 0.95}, "Dinner was wonderful"),
+    600: (AXES[2], {"ko": 0.95, "en": 0.05}, "내일 할머니 댁에 가자"),
+    300: ((AXES[0] + AXES[1]) / np.sqrt(2), {"ko": 0.95, "en": 0.05}, "과일 좀 더 먹을래"),
+    800: (AXES[3], {"ko": 0.95, "en": 0.05}, "네"),
+}
+
+
+def voice_of(audio):
+    """The tone (voice) that dominates an audio clip."""
+    spectrum = np.abs(np.fft.rfft(audio))
+    freq = np.argmax(spectrum) * SR / len(audio)
+    return min(VOICES, key=lambda f: abs(f - freq))
+
+
+class FakeASR:
+    def __init__(self):
+        self.bad = False
+        self.calls = []
+
+    def encode(self, audio):
+        return voice_of(audio)
+
+    def language_probs(self, voice, languages):
+        return {lang: VOICES[voice][1].get(lang, 0.0) for lang in languages}
+
+    def decode(self, voice, language, temperature):
+        self.calls.append((voice, language))
+        if self.bad:
+            return Hypothesis("시청해 주셔서 감사합니다", (1, 2, 3), language, -0.8, 0.1, 1.0)
+        text = VOICES[voice][2]
+        return Hypothesis(text, tuple(text.split()), language, -0.2, 0.01, 1.1)
+
+
+class FakeDiarizer:
+    """Turns from the dominant tone of each 100 ms frame."""
+
+    def __call__(self, audio):
+        turns = []
+        for i in range(len(audio) // 1600):
+            frame = audio[i * 1600:(i + 1) * 1600]
+            if np.sqrt(np.mean(frame**2)) < 0.05:
+                continue
+            voice, start = voice_of(frame), i * 0.1
+            if turns and turns[-1].speaker == voice and start - turns[-1].end < 0.3:
+                turns[-1] = turns[-1]._replace(end=start + 0.1)
+            else:
+                turns.append(Turn(start, start + 0.1, voice))
+        return turns
+
+
+class StepWorker:
+    """Runs queued jobs when told to, finals first, like the GPU worker."""
+
+    def __init__(self):
+        self.finals, self.partial, self.partials_submitted = deque(), None, 0
+
+    def submit_final(self, job):
+        self.finals.append(job)
+
+    def submit_partial(self, job):
+        self.partial = job
+        self.partials_submitted += 1
+
+    def has_finals(self):
+        return bool(self.finals)
+
+    def run_all(self):
+        while self.finals or self.partial:
+            if self.finals:
+                self.finals.popleft()()
+            else:
+                job, self.partial = self.partial, None
+                job()
+
+
+def energy_gate():
+    return lambda window: float(np.sqrt(np.mean(window**2))) > 0.05
+
+
+def tone(seconds, freq):
+    t = np.arange(int(seconds * RATE)) / RATE
+    return 0.5 * np.sin(2 * np.pi * freq * t)
+
+
+def silence(seconds):
+    return np.zeros(int(seconds * RATE))
+
+
+def make(diarizer=None, languages=("ko", "en"), max_speakers=5):
+    worker = StepWorker()
+    engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0], diarizer, worker)
+    messages = []
+    stream = engine.open(Hello(RATE, languages, max_speakers), messages.append)
+    return engine, stream, messages
+
+
+def feed(stream, engine, audio, chunk=0.1):
+    """Feed 48 kHz audio in 100 ms Int16 frames, letting the worker keep up."""
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
+    step = int(chunk * RATE)
+    for i in range(0, len(pcm), step):
+        stream.feed(pcm[i:i + step].tobytes())
+        engine.worker.run_all()
+
+
+def finals(messages):
+    return [m for m in messages if m["type"] == "segment" and m["final"]]
+
+
+def test_one_utterance_gives_partials_then_one_final_with_the_same_id():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([silence(0.5), tone(3.0, 200), silence(1.0)]))
+
+    partials = [m for m in messages if m["type"] == "segment" and not m["final"]]
+    assert len(partials) == 2  # at 1.5 s and 1 s later
+    assert messages[-1] == {"type": "segment", "id": "1", "speaker": "1", "role": "other",
+                            "language": "ko", "text": "오늘 저녁 정말 맛있었어요", "final": True}
+    assert {m["id"] for m in partials} == {"1"}
+    assert [m["speaker"] for m in partials] == [None, None]  # nobody known before the first final
+    assert partials[0]["text"] == "오늘 저녁 정말 맛있었어요"
+
+
+def test_partials_of_a_known_speaker_carry_the_label_and_role():
+    engine, stream, messages = make()
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0)]))
+    messages.clear()
+
+    feed(stream, engine, np.concatenate([tone(2.0, 200), silence(1.0)]))
+
+    assert (messages[0]["final"], messages[0]["speaker"], messages[0]["role"]) == (False, "1", "other")
+
+
+def test_partials_wait_twice_their_cost(monkeypatch):
+    ticks = iter(np.arange(0, 100, 0.75))
+    monkeypatch.setattr(pipeline_module, "_now", lambda: next(ticks))  # every partial costs 0.75 s
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([silence(0.5), tone(4.0, 200), silence(1.0)]))
+
+    assert engine.worker.partials_submitted == 2  # at 1.5 s and 3.0 s instead of every second
+
+
+def test_no_partials_under_1_5_s_of_speech():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([silence(0.5), tone(1.4, 200), silence(1.0)]))
+
+    assert [m["final"] for m in messages] == [True]
+
+
+def test_a_speaker_and_the_owner_get_their_own_labels_and_roles():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0), tone(2.5, 440), silence(1.0)]))
+
+    got = [(m["id"], m["speaker"], m["role"], m["language"]) for m in finals(messages)]
+    assert got == [("1", "1", "other", "ko"), ("2", "2", "owner", "en")]
+
+
+def test_pause_shorter_than_the_cut_cancels_the_speculative_final():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(1.2, 200), silence(0.45), tone(1.2, 200), silence(1.0)]))
+
+    assert [m["id"] for m in finals(messages)] == ["1"]
+    assert len(finals(messages)) == 1
+
+
+def test_hallucinated_final_withdraws_its_live_partial():
+    engine, stream, messages = make()
+    feed(stream, engine, tone(2.0, 200))
+    engine.asr.bad = True
+
+    feed(stream, engine, silence(1.0))
+
+    assert messages[-1] == {"type": "drop", "id": "1"}
+    assert finals(messages) == []
+
+
+def test_hallucination_without_a_partial_sends_nothing():
+    engine, stream, messages = make()
+    engine.asr.bad = True
+
+    feed(stream, engine, np.concatenate([tone(1.2, 200), silence(1.0)]))
+
+    assert messages == []
+
+
+def test_short_utterance_has_no_speaker():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0), tone(0.8, 800), silence(1.0)]))
+
+    assert [m["speaker"] for m in finals(messages)] == ["1", None]
+
+
+def test_back_to_back_turns_are_split_into_two_segments():
+    engine, stream, messages = make(diarizer=FakeDiarizer())
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0), tone(2.5, 440), silence(1.0)]))
+    messages.clear()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 440), silence(0.15), tone(2.5, 200), silence(1.0)]))
+
+    got = [(m["speaker"], m["language"]) for m in finals(messages)]
+    assert got == [("2", "en"), ("1", "ko")]
+    assert len({m["id"] for m in finals(messages)}) == 2
+
+
+def test_without_a_diarizer_back_to_back_turns_stay_one_segment():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 440), silence(0.15), tone(2.5, 200), silence(1.0)]))
+
+    assert len(finals(messages)) == 1
+
+
+def test_a_segment_matching_two_speakers_merges_them_first():
+    engine, stream, messages = make()
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0), tone(2.5, 600), silence(1.0)]))
+    engine.embedder = lambda audio: (AXES[0] + AXES[2]) / np.sqrt(2)
+    messages.clear()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 300), silence(1.0)]))
+
+    kinds = [m["type"] for m in messages if m["type"] != "segment" or m["final"]]
+    assert kinds == ["speakers", "segment"]
+    assert messages[-2] == {"type": "speakers", "merge": {"2": "1"}}
+    assert messages[-1]["speaker"] == "1"
+
+
+def test_utterance_over_8_s_is_cut_into_two_finals():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(9.0, 800), silence(1.0)]))
+
+    assert [m["id"] for m in finals(messages)] == ["1", "2"]
+
+
+def test_finish_flushes_the_open_utterance():
+    engine, stream, messages = make()
+    feed(stream, engine, tone(1.5, 200))
+
+    async def finish():
+        task = asyncio.ensure_future(stream.finish())
+        await asyncio.sleep(0)
+        engine.worker.run_all()
+        await task
+
+    asyncio.run(finish())
+
+    assert len(finals(messages)) == 1
+
+
+def test_closed_stream_ignores_audio_and_queued_jobs():
+    engine, stream, messages = make()
+    stream.feed((tone(2.0, 200) * 32767).astype("<i2").tobytes())
+    stream.feed((silence(0.4) * 32767).astype("<i2").tobytes())  # speculative final queued
+
+    stream.close()
+    engine.worker.run_all()
+    stream.feed((silence(1.0)).astype("<i2").tobytes())
+
+    assert messages == []
+
+
+def test_turkish_owner_with_korean_family():
+    engine, stream, messages = make(languages=("en", "tr", "ko"))
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0)]))
+
+    assert finals(messages)[0]["role"] == "other"
+
+
+@pytest.mark.parametrize("peak", [0.1, 0.9])
+def test_peak_normalise_to_minus_3_dbfs(peak):
+    audio = np.array([0.0, peak, -peak / 2], np.float32)
+
+    assert np.max(np.abs(peak_normalise(audio))) == pytest.approx(10 ** (-3 / 20))
+
+
+def test_peak_normalise_leaves_silence_alone():
+    silent = np.zeros(10, np.float32)
+
+    assert np.array_equal(peak_normalise(silent), silent)
+    assert len(peak_normalise(np.zeros(0, np.float32))) == 0

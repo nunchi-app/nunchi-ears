@@ -58,6 +58,7 @@ def test_one_utterance_starts_speculates_and_ends_with_padding():
     assert np.array_equal(spec.utterance.audio, end.utterance.audio)
     assert end.utterance.speech_seconds == pytest.approx(2.0, abs=W)
     assert end.utterance.end_time == pytest.approx(3.0, abs=W)
+    assert end.utterance.start_time == pytest.approx(1.0 - 0.3, abs=2 * W)
     assert not end.forced
 
 
