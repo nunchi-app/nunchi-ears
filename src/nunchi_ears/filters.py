@@ -58,20 +58,36 @@ def _too_fast(text: str, seconds: float) -> bool:
             or len(_LATIN_WORD.findall(text)) > MAX_WORDS_PER_S * seconds)
 
 
+def _silent(avg_logprob: float, no_speech_prob: float) -> bool:
+    return no_speech_prob > 0.6 and avg_logprob < -1.0
+
+
+def _short_and_unsure(seconds: float, no_speech_prob: float) -> bool:
+    """Short phrases (네, 감사합니다) survive only with low no-speech and 0.4 s or more."""
+    return seconds < SHORT_SPEECH_S and not (no_speech_prob < SHORT_MAX_NO_SPEECH and seconds >= SHORT_MIN_S)
+
+
+def _unsure_blocklisted(text: str, avg_logprob: float, seconds: float) -> bool:
+    return _blocklisted(text) and (avg_logprob < -0.7 or seconds < 1.5)
+
+
+def _looping(tokens: Sequence) -> bool:
+    return len(tokens) - len(collapse_loops(tokens)) > len(tokens) / 2
+
+
 def hallucination(text: str, tokens: Sequence, speech_seconds: float,
                   avg_logprob: float, no_speech_prob: float) -> str | None:
     """Why a decode looks hallucinated, or None to keep it."""
     if not any(c.isalnum() for c in text):
         return "empty"
-    if no_speech_prob > 0.6 and avg_logprob < -1.0:
+    if _silent(avg_logprob, no_speech_prob):
         return "silence"
-    if speech_seconds < SHORT_SPEECH_S and not (
-            no_speech_prob < SHORT_MAX_NO_SPEECH and speech_seconds >= SHORT_MIN_S):
+    if _short_and_unsure(speech_seconds, no_speech_prob):
         return "short"
-    if _blocklisted(text) and (avg_logprob < -0.7 or speech_seconds < 1.5):
+    if _unsure_blocklisted(text, avg_logprob, speech_seconds):
         return "blocklist"
     if _too_fast(text, speech_seconds):
         return "rate"
-    if len(tokens) - len(collapse_loops(tokens)) > len(tokens) / 2:
+    if _looping(tokens):
         return "loop"
     return None

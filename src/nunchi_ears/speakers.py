@@ -85,16 +85,20 @@ class SpeakerRegistry:
                single_speaker: bool = True) -> tuple[str | None, dict[str, str]]:
         """Return (label, merges {absorbed: survivor}) for one segment's embedding."""
         embedding = _unit(embedding)
-        ranked = self._ranked(embedding) + [(-1.0, None), (-1.0, None)]
-        (best_score, best), (second_score, second) = ranked[0], ranked[1]
+        (best_score, best), (second_score, second) = (self._ranked(embedding) + [(-1.0, None)] * 2)[:2]
         if best_score >= JOIN:
-            if single_speaker and seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN:
-                best.learn(embedding)
-            merges = self._merge(best, second) if second_score >= JOIN else {}
-            return self.resolve(best.label), merges
+            clear_win = single_speaker and seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN
+            return self._join(best, embedding, clear_win, second if second_score >= JOIN else None)
         if best_score < NEW and seconds >= NEW_MIN_S and self.count < max_speakers:
             return self._create(embedding), {}
         return (best.label if best else None), {}
+
+    def _join(self, best: _Cluster, embedding, learn: bool, twin: _Cluster | None):
+        """Join `best`; learn from clear wins; a segment that also joins `twin` merges the two."""
+        if learn:
+            best.learn(embedding)
+        merges = self._merge(best, twin) if twin else {}
+        return self.resolve(best.label), merges
 
     def record_language(self, label: str | None, language: str, probability: float, seconds: float):
         cluster = self._clusters.get(self.resolve(label))
