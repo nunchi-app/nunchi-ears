@@ -1,0 +1,133 @@
+"""VAD segmentation (§8.2) on synthetic audio."""
+
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+from nunchi_ears.models import model_path
+from nunchi_ears.vad import SR, WINDOW, Segmenter, SileroGate
+
+W = WINDOW / SR  # 32 ms
+
+
+def tone(seconds, freq=220.0, amp=0.5):
+    t = np.arange(int(seconds * SR)) / SR
+    return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def silence(seconds):
+    return np.zeros(int(seconds * SR), np.float32)
+
+
+def energy_gate(window):
+    return float(np.sqrt(np.mean(window**2))) > 0.05
+
+
+def segment(audio, gate=energy_gate, flush=False):
+    """Feed audio window by window; return (events, window index of each event)."""
+    seg = Segmenter()
+    events = []
+    for i in range(len(audio) // WINDOW):
+        window = audio[i * WINDOW:(i + 1) * WINDOW]
+        events += [(i, e) for e in seg.push(window, gate(window))]
+    if flush:
+        events += [(None, e) for e in seg.flush()]
+    return events, seg
+
+
+def kinds(events):
+    return [type(e).__name__ for _, e in events]
+
+
+def test_one_utterance_starts_speculates_and_ends_with_padding():
+    audio = np.concatenate([silence(1.0), tone(2.0), silence(1.0)])
+
+    events, _ = segment(audio)
+
+    assert kinds(events) == ["Started", "Speculated", "Ended"]
+    (i_start, start), (i_spec, spec), (i_end, end) = events
+    assert start.uid == spec.uid == end.uid == 1
+    # starts after 0.25 s of speech, speculates at 0.3 s of silence, ends at 0.6 s
+    assert (i_start + 1) * W - 1.0 == pytest.approx(0.25, abs=W)
+    assert (i_spec + 1) * W - 3.0 == pytest.approx(0.3, abs=W)
+    assert (i_end + 1) * W - 3.0 == pytest.approx(0.6, abs=W)
+    # 0.3 s pads before and after the speech; the speculative audio is the final audio
+    assert len(end.utterance.audio) / SR == pytest.approx(2.0 + 0.6, abs=2 * W)
+    assert np.array_equal(spec.utterance.audio, end.utterance.audio)
+    assert end.utterance.speech_seconds == pytest.approx(2.0, abs=W)
+    assert end.utterance.end_time == pytest.approx(3.0, abs=W)
+    assert not end.forced
+
+
+def test_speech_shorter_than_min_speech_is_ignored():
+    audio = np.concatenate([silence(0.5), tone(0.2), silence(1.0)])
+
+    assert segment(audio)[0] == []
+
+
+def test_pause_under_the_end_silence_keeps_one_utterance_and_resumes():
+    audio = np.concatenate([silence(0.5), tone(1.0), silence(0.4), tone(1.0), silence(1.0)])
+
+    events, _ = segment(audio)
+
+    assert kinds(events) == ["Started", "Speculated", "Resumed", "Speculated", "Ended"]
+    assert events[-1][1].utterance.speech_seconds == pytest.approx(2.4, abs=2 * W)
+
+
+def test_pause_over_the_end_silence_makes_two_utterances():
+    audio = np.concatenate([silence(0.5), tone(1.0), silence(0.8), tone(1.0), silence(1.0)])
+
+    events, _ = segment(audio)
+
+    assert kinds(events) == ["Started", "Speculated", "Ended"] * 2
+    assert [e.uid for _, e in events] == [1, 1, 1, 2, 2, 2]
+
+
+def test_long_speech_is_cut_at_8_s_and_continues_as_a_new_utterance():
+    audio = np.concatenate([silence(0.5), tone(10.0), silence(1.0)])
+
+    events, _ = segment(audio)
+
+    assert kinds(events) == ["Started", "Ended", "Started", "Speculated", "Ended"]
+    cut = events[1][1]
+    assert cut.forced
+    assert cut.utterance.speech_seconds == pytest.approx(8.0, abs=W)
+    assert events[-1][1].utterance.speech_seconds == pytest.approx(2.0, abs=2 * W)
+
+
+def test_flush_ends_an_open_utterance():
+    audio = np.concatenate([silence(0.5), tone(1.0)])
+
+    events, seg = segment(audio, flush=True)
+
+    assert kinds(events) == ["Started", "Ended"]
+    assert not seg.active
+    assert segment(silence(1.0), flush=True)[0] == []
+
+
+def test_live_properties_for_partial_scheduling():
+    _, seg = segment(np.concatenate([tone(2.0), silence(0.2)]))
+
+    assert seg.active and seg.uid == 1
+    assert seg.speech_seconds == pytest.approx(2.0, abs=W)
+    assert seg.silence_seconds == pytest.approx(0.2, abs=2 * W)
+    assert len(seg.audio()) / SR == pytest.approx(2.2, abs=W)
+
+
+@pytest.mark.skipif(shutil.which("say") is None or not model_path("vad").exists(),
+                    reason="needs macOS say and the Silero model")
+def test_silero_finds_one_utterance_in_synthesized_speech(tmp_path):
+    raw = tmp_path / "speech.raw"
+    subprocess.run(["say", "-v", "Samantha", "-o", str(tmp_path / "s.aiff"), "Hello, how was your day?"], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(tmp_path / "s.aiff"), "-ar", "16000", "-ac", "1",
+                    "-f", "s16le", str(raw)], check=True)
+    speech = np.fromfile(raw, np.int16).astype(np.float32) / 32768
+    rng = np.random.default_rng(0)
+    noise = lambda s: (rng.standard_normal(int(s * SR)) * 0.001).astype(np.float32)  # noqa: E731
+    audio = np.concatenate([noise(1.0), speech, noise(1.5)])
+
+    events, _ = segment(audio, gate=SileroGate(model_path("vad")))
+
+    assert kinds(events) == ["Started", "Speculated", "Ended"]
