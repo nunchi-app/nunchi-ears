@@ -108,7 +108,6 @@ class _Piece:
     speech_seconds: float
     start: float  # stream time of the piece start
     end: float
-    single_speaker: bool = True
 
 
 class AudioStream:
@@ -119,13 +118,13 @@ class AudioStream:
         self._resampler = soxr.ResampleStream(hello.sample_rate, SR, 1, dtype="float32")
         self._gate = engine.make_gate()
         self._segmenter = Segmenter()
-        self._pending = np.zeros(0, np.float32)
+        self._pending = np.array([], np.float32)
         self._utterances: dict[int, _Utterance] = {}
         self._closed = False
         self._last_partial_at = -1e9
         self._partial_cost = 0.0
         self._last_speaker: str | None = None  # worker thread only
-        self._last_end = -1e9
+        self._last_end = float("-inf")
 
     # --- event loop thread -------------------------------------------------
 
@@ -217,7 +216,7 @@ class AudioStream:
         log.debug("final %s: waited %.2f s", state.seg_id, _now() - queued)
         for i, piece in enumerate(self._pieces(utterance)):
             seg_id = state.seg_id if i == 0 else self._engine.next_id()
-            segment, merges = self._final_piece(seg_id, piece)
+            segment, merges = self._final_piece(seg_id, piece, after_turn=i > 0)
             messages = [{"type": "speakers", "merge": merges}] if merges else []
             if segment:
                 messages.append(segment)
@@ -237,9 +236,9 @@ class AudioStream:
         t0 = utterance.start_time
         return [_Piece(audio[int(s * SR):int(e * SR)], speech, t0 + s, t0 + e) for s, e, speech in pieces]
 
-    def _final_piece(self, seg_id: str, piece: _Piece) -> tuple[dict | None, dict]:
+    def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool) -> tuple[dict | None, dict]:
         registry = self._engine.registry
-        speaker, merges = self._speaker(piece)
+        speaker, merges = self._speaker(piece, after_turn)
         prior = registry.prior(speaker, self._hello.languages)
         hyp, probability = transcribe(self._engine.asr, piece.audio, piece.speech_seconds,
                                       self._hello.languages, prior)
@@ -255,9 +254,10 @@ class AudioStream:
         role = registry.role(speaker, self._hello.owner_languages)
         return segment_message(seg_id, registry.resolve(speaker), role, hyp.language, hyp.text, True), merges
 
-    def _speaker(self, piece: _Piece) -> tuple[str | None, dict]:
+    def _speaker(self, piece: _Piece, after_turn: bool) -> tuple[str | None, dict]:
+        """Too short to embed: keep the previous speaker unless the turn split just changed it."""
         registry = self._engine.registry
         if piece.speech_seconds < MIN_EMBED_S:
-            return inherited_speaker(piece.start - self._last_end, registry.resolve(self._last_speaker)), {}
-        return registry.assign(self._engine.embedder(piece.audio), piece.speech_seconds,
-                               self._hello.max_speakers, piece.single_speaker)
+            previous = None if after_turn else registry.resolve(self._last_speaker)
+            return inherited_speaker(piece.start - self._last_end, previous), {}
+        return registry.assign(self._engine.embedder(piece.audio), piece.speech_seconds, self._hello.max_speakers)

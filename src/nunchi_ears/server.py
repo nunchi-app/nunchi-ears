@@ -136,6 +136,9 @@ class EarsServer:
                 return await conn.end(problem.to_message(), CLOSE_POLICY, problem.code)
             except _Bye:
                 return await conn.end(reason="bye")
+            except Exception:
+                log.exception("internal error")
+                return await conn.end(ProtocolError("internal", "server error").to_message(), 1011, "internal")
 
     @staticmethod
     async def _dispatch(conn: Connection, msg) -> bool:

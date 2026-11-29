@@ -83,3 +83,33 @@ def test_failures_older_than_a_minute_are_forgotten():
     throttle.record_failure()
 
     assert not throttle.locked()
+
+
+def test_lock_ends_exactly_one_minute_later():
+    clock = FakeClock()
+    throttle = AuthThrottle(clock=clock)
+    for _ in range(6):
+        throttle.record_failure()
+
+    clock.now += 60
+    assert not throttle.locked()
+
+
+def test_a_failure_exactly_a_minute_old_is_forgotten():
+    clock = FakeClock()
+    throttle = AuthThrottle(clock=clock)
+    for _ in range(5):
+        throttle.record_failure()
+
+    clock.now += 60
+    throttle.record_failure()
+
+    assert not throttle.locked()
+
+
+def test_missing_config_directories_are_created(tmp_path):
+    path = tmp_path / "a" / "b" / "token"
+
+    load_or_create_token(path)
+
+    assert path.exists()

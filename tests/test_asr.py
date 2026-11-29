@@ -140,3 +140,35 @@ def test_partial_is_abandoned_after_the_encoder_when_a_final_waits():
 
     assert transcribe_partial(asr, "audio", ("ko", "en"), locked="ko", abandon=lambda: True) is None
     assert asr.encodes == 1 and asr.decodes == []
+
+
+def test_prior_mixes_into_every_language():
+    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO, "en": EN})
+
+    _, prob = transcribe(asr, "audio", 2.0, ("ko", "en"), prior={"ko": 0.5, "en": 0.5})
+
+    assert prob == pytest.approx(0.85 * 0.9 + 0.15 * 0.5)
+
+
+def test_exactly_0_8_and_exactly_1_s_count_as_sure_and_long():
+    asr = FakeASR({"ko": 0.8, "en": 0.2}, {"ko": KO, "en": EN})
+
+    transcribe(asr, "audio", 1.0, ("ko", "en"))
+
+    assert asr.decodes == [("ko", 0.0)]
+
+
+@pytest.mark.parametrize(
+    "first, retries",
+    [
+        (KO._replace(compression_ratio=2.4), False),
+        (KO._replace(avg_logprob=-1.0), False),
+        (KO._replace(avg_logprob=-1.2, no_speech_prob=0.6), True),
+    ],
+)
+def test_retry_thresholds_are_strict(first, retries):
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {("ko", 0.0): first, ("ko", 0.4): KO})
+
+    transcribe(asr, "audio", 2.0, ("ko", "en"))
+
+    assert len(asr.decodes) == (2 if retries else 1)

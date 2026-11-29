@@ -80,7 +80,7 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     ranked = sorted(languages, key=probs.get, reverse=True)[:2]
     candidates = (decode_with_fallback(asr, features, lang) for lang in ranked)
     valid = (h for h in candidates if script_ok(h.text, h.language))
-    if len(ranked) > 1 and (probs[ranked[0]] < SURE or speech_seconds < SHORT_S):
+    if probs[ranked[0]] < SURE or speech_seconds < SHORT_S:  # one language: max of one
         best = max(valid, key=lambda h: h.avg_logprob, default=None)
     else:
         best = next(valid, None)

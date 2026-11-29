@@ -22,6 +22,8 @@ class FakeStream:
         self.closed = False
 
     def feed(self, pcm):
+        if pcm == b"boom":
+            raise RuntimeError("pipeline failure")
         self.fed.append(pcm)
         self.emit({"type": "segment", "id": str(len(self.fed)), "speaker": None, "role": None,
                    "language": "ko", "text": "partial", "final": False})
@@ -317,3 +319,41 @@ def test_regular_pings_keep_the_client_open():
         return True
 
     assert run(scenario, ping_timeout=0.3)
+
+
+def test_text_is_sent_as_utf_8_not_escaped():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            await ws.send(json.dumps({"type": "bye"}))
+            return await ws.recv()
+
+    assert "끝" in run(scenario)
+
+
+def test_audio_does_not_count_as_a_ping():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            with pytest.raises(ConnectionClosed):
+                for _ in range(20):
+                    await ws.send(b"\x00\x00" * 160)
+                    await asyncio.sleep(0.05)
+            return pipeline.streams[0].fed
+
+    assert 0 < len(run(scenario, ping_timeout=0.3)) < 20
+
+
+def test_pipeline_failure_is_an_internal_error():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            await ws.send(b"boom")
+            while (msg := await recv_json(ws))["type"] != "error":
+                pass
+            with pytest.raises(ConnectionClosed) as closed:
+                await ws.recv()
+            return msg, closed.value.rcvd.code
+
+    msg, code = run(scenario)
+    assert (msg["code"], code) == ("internal", 1011)

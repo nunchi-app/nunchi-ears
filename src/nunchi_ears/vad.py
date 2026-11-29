@@ -37,7 +37,6 @@ class SileroGate:
         config.silero_vad.min_silence_duration = 0.0
         config.silero_vad.window_size = WINDOW
         config.sample_rate = SR
-        config.num_threads = 1
         self._model = sherpa_onnx.VadModel.create(config)
         self._context = np.zeros(self._model.window_size() - WINDOW, np.float32)  # v5 wants 64 samples of context
 
@@ -89,7 +88,6 @@ class Segmenter:
         self.active = False
         self._windows: list[np.ndarray] = []
         self._speech_start = self._speech_end = self._silence = 0
-        self._speculated = False
 
     @property
     def speech_seconds(self) -> float:
@@ -132,11 +130,9 @@ class Segmenter:
         self._speech_start = speech_start
         self._speech_end = len(windows)
         self._silence = self._onset = 0
-        self._speculated = False
 
     def _on_speech(self) -> list:
-        events = [Resumed(self.uid)] if self._speculated else []
-        self._speculated = False
+        events = [Resumed(self.uid)] if self._silence >= SPECULATE_AFTER else []
         self._silence = 0
         self._speech_end = len(self._windows)
         if self._speech_end - self._speech_start >= MAX_SPEECH:
@@ -148,7 +144,6 @@ class Segmenter:
     def _on_silence(self) -> list:
         self._silence += 1
         if self._silence == SPECULATE_AFTER:
-            self._speculated = True
             return [Speculated(self.uid, self._utterance())]
         if self._silence >= END_AFTER:
             return self._end()
@@ -158,7 +153,7 @@ class Segmenter:
         event = Ended(self.uid, self._utterance())
         self.active = False
         self._history.clear()
-        self._history.extend(self._windows[-PAD:])
+        self._history.extend(self._windows)  # the deque keeps only the pre-roll's worth
         return [event]
 
     def _utterance(self) -> Utterance:

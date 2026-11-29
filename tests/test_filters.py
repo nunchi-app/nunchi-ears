@@ -79,6 +79,13 @@ def guard(text, seconds, tokens=None, **scores):
         ("네", 0.5, {"no_speech_prob": 0.45}, "short"),
         ("네", 0.3, {"no_speech_prob": 0.1}, "short"),
         ("네", 1.0, {"no_speech_prob": 0.45}, None),
+        ("네", 0.5, {"no_speech_prob": 0.4}, "short"),
+        ("네", 0.4, {"no_speech_prob": 0.1}, None),
+        # every threshold is strict
+        ("오늘 저녁 정말 맛있었어요", 2.0, {"no_speech_prob": 0.6, "avg_logprob": -1.2}, None),
+        ("오늘 저녁 정말 맛있었어요", 2.0, {"no_speech_prob": 0.7, "avg_logprob": -1.0}, None),
+        ("시청해 주셔서 감사합니다", 2.0, {"avg_logprob": -0.7}, None),
+        ("시청해 주셔서 감사합니다", 1.5, {}, None),
     ],
 )
 def test_hallucination_guard(text, seconds, scores, reason):
@@ -100,3 +107,7 @@ def test_collapse_handles_multi_token_runs():
     assert collapse_loops([5, 6, 7, 8] * 3 + [9]) == [5, 6, 7, 8, 9]
     assert collapse_loops([1, 1, 2, 2]) == [1, 1, 2, 2]
     assert collapse_loops([]) == []
+
+
+def test_collapsing_exactly_half_is_not_a_loop():
+    assert guard("네 네 네 네 알겠어요 진짜", 3.0) is None  # 6 tokens, 3 removed

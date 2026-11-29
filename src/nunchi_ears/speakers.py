@@ -81,13 +81,15 @@ class SpeakerRegistry:
         ranked = self._ranked(_unit(embedding))
         return ranked[0][1].label if ranked and ranked[0][0] >= JOIN else None
 
-    def assign(self, embedding, seconds: float, max_speakers: int,
-               single_speaker: bool = True) -> tuple[str | None, dict[str, str]]:
-        """Return (label, merges {absorbed: survivor}) for one segment's embedding."""
+    def assign(self, embedding, seconds: float, max_speakers: int) -> tuple[str | None, dict[str, str]]:
+        """Return (label, merges {absorbed: survivor}) for one segment's embedding.
+
+        Segments are single-speaker by construction: the turn split cuts at speaker changes.
+        """
         embedding = _unit(embedding)
         (best_score, best), (second_score, second) = (self._ranked(embedding) + [(-1.0, None)] * 2)[:2]
         if best_score >= JOIN:
-            clear_win = single_speaker and seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN
+            clear_win = seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN
             return self._join(best, embedding, clear_win, second if second_score >= JOIN else None)
         if best_score < NEW and seconds >= NEW_MIN_S and self.count < max_speakers:
             return self._create(embedding), {}
@@ -108,10 +110,11 @@ class SpeakerRegistry:
     def prior(self, label: str | None, languages) -> dict[str, float] | None:
         """Language history as a distribution, once the speaker has 3 confident utterances."""
         cluster = self._clusters.get(self.resolve(label))
-        total = sum(cluster.votes[lang] for lang in languages) if cluster else 0
+        votes = cluster.votes if cluster else Counter()
+        total = sum(votes[lang] for lang in languages)
         if total < PRIOR_AFTER:
             return None
-        return {lang: cluster.votes[lang] / total for lang in languages}
+        return {lang: votes[lang] / total for lang in languages}
 
     def role(self, label: str | None, owner_languages) -> str | None:
         cluster = self._clusters.get(self.resolve(label))
@@ -152,5 +155,6 @@ def _split_votes(cluster: _Cluster, owner_languages) -> tuple[int, int]:
 
 
 def _unit(v) -> np.ndarray:
-    v = np.asarray(v, np.float32)
-    return v / (np.linalg.norm(v) + 1e-9)
+    v = np.asarray(v, np.float64)
+    norm = np.linalg.norm(v)
+    return v / norm if norm else v

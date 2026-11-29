@@ -9,7 +9,8 @@ import pytest
 from nunchi_ears import pipeline as pipeline_module
 from nunchi_ears.asr import Hypothesis
 from nunchi_ears.diarize import Turn
-from nunchi_ears.pipeline import Engine, FinalJob, peak_normalise
+from nunchi_ears.pipeline import Engine, FinalJob, _Piece, peak_normalise
+from nunchi_ears.vad import Utterance
 from nunchi_ears.protocol import Hello
 
 RATE = 48000
@@ -113,13 +114,14 @@ def make(diarizer=None, languages=("ko", "en"), max_speakers=5):
     return engine, stream, messages
 
 
-def feed(stream, engine, audio, chunk=0.1):
-    """Feed 48 kHz audio in 100 ms Int16 frames, letting the worker keep up."""
+def feed(stream, engine, audio, chunk=0.1, run=True):
+    """Feed 48 kHz audio in 100 ms Int16 frames, letting the worker keep up (or not)."""
     pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
     step = int(chunk * RATE)
     for i in range(0, len(pcm), step):
         stream.feed(pcm[i:i + step].tobytes())
-        engine.worker.run_all()
+        if run:
+            engine.worker.run_all()
 
 
 def finals(messages):
@@ -361,3 +363,88 @@ def test_final_job_cancelled_mid_way_stops_decoding():
     ref[0].commit()
 
     assert (sent, pieces.decoded) == ([], 1)
+
+
+def test_quiet_audio_is_not_speech():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(2.0, 200) * 0.04, silence(1.0)]))
+
+    assert messages == []
+
+
+def test_hallucinated_partials_are_not_shown():
+    engine, stream, messages = make()
+    engine.asr.bad = True
+
+    feed(stream, engine, np.concatenate([tone(2.0, 200), silence(1.0)]))
+
+    assert messages == []
+
+
+def test_no_partial_while_a_final_is_queued():
+    engine, stream, messages = make()
+
+    for audio in (tone(1.2, 200), silence(0.4), tone(1.5, 200)):  # the pause queues a final, then speech resumes
+        feed(stream, engine, audio, run=False)
+
+    assert engine.worker.has_finals()
+    assert engine.worker.partials_submitted == 0
+
+
+def test_short_continuation_after_an_8_s_cut_keeps_the_speaker():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(8.7, 800), silence(1.0)]))
+
+    assert [m["speaker"] for m in finals(messages)] == ["1", "1"]
+
+
+def test_short_piece_after_a_turn_change_has_no_speaker():
+    engine, stream, messages = make(diarizer=FakeDiarizer())
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(0.15), tone(0.7, 800), silence(1.0)]))
+
+    assert [(m["speaker"], m["text"]) for m in finals(messages)] == [("1", "오늘 저녁 정말 맛있었어요"), (None, "네")]
+
+
+def tone16(seconds, freq):
+    return (0.5 * np.sin(2 * np.pi * freq * np.arange(int(seconds * SR)) / SR)).astype(np.float32)
+
+
+def test_split_pieces_carry_their_own_audio_and_stream_times():
+    engine, stream, _ = make(diarizer=FakeDiarizer())
+    audio = np.concatenate([tone16(2.5, 200), np.zeros(int(0.15 * SR), np.float32), tone16(2.5, 440)])
+
+    first, second = stream._pieces(Utterance(audio, 5.0, start_time=10.0, end_time=15.15))
+
+    cut = first.end - 10.0
+    assert 2.4 < cut < 2.8
+    assert (first.start, second.start, second.end) == (10.0, first.end, pytest.approx(10.0 + len(audio) / SR))
+    assert len(first.audio) == int(cut * SR)
+    assert len(first.audio) + len(second.audio) == len(audio)
+
+
+def test_a_whole_utterance_starts_where_its_speech_starts():
+    engine, stream, _ = make()
+
+    (whole,) = stream._pieces(Utterance(tone16(2.0, 200), 1.4, start_time=9.0, end_time=10.7))
+
+    assert (whole.start, whole.end, whole.speech_seconds) == (pytest.approx(9.3), 10.7, 1.4)
+
+
+def test_exactly_1_s_of_speech_is_embedded_rather_than_inherited():
+    engine, stream, _ = make()
+    engine.registry.assign(AXES[0], seconds=3.0, max_speakers=5)
+    engine.registry.assign(AXES[1], seconds=3.0, max_speakers=5)
+    stream._last_speaker, stream._last_end = "1", 20.0
+
+    speaker, _ = stream._speaker(_Piece(tone16(1.3, 440), 1.0, start=20.1, end=21.1), after_turn=False)
+
+    assert speaker == "2"
+
+
+def test_peak_normalise_threshold_is_strict():
+    tiny = np.array([1e-4, 0.0])
+
+    assert np.array_equal(peak_normalise(tiny), tiny)

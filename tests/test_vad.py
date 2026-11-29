@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from nunchi_ears.models import model_path
-from nunchi_ears.vad import SR, WINDOW, Segmenter, SileroGate
+from nunchi_ears.vad import END_AFTER, MAX_SPEECH, MIN_SPEECH, PAD, SPECULATE_AFTER, SR, WINDOW, Segmenter, SileroGate
 
 W = WINDOW / SR  # 32 ms
 
@@ -132,3 +132,50 @@ def test_silero_finds_one_utterance_in_synthesized_speech(tmp_path):
     events, _ = segment(audio, gate=SileroGate(model_path("vad")))
 
     assert kinds(events) == ["Started", "Speculated", "Ended"]
+
+
+def from_windows(pattern):
+    """Window-aligned audio: '#' is a speech window, '.' a silent one."""
+    loud = tone(W)[:WINDOW]
+    return np.concatenate([loud if c == "#" else np.zeros(WINDOW, np.float32) for c in pattern])
+
+
+def test_start_end_and_speculation_land_on_exact_windows():
+    pattern = "." * 20 + "#" * 40 + "." * 30
+    events, _ = segment(from_windows(pattern))
+
+    assert [(i, type(e).__name__) for i, e in events] == [
+        (20 + MIN_SPEECH - 1, "Started"), (60 + SPECULATE_AFTER - 1, "Speculated"), (60 + END_AFTER - 1, "Ended")]
+    utterance = events[-1][1].utterance
+    assert utterance.speech_seconds == pytest.approx(40 * W, abs=1e-9)
+    assert len(utterance.audio) == (PAD + 40 + PAD) * WINDOW
+    assert utterance.start_time == pytest.approx((20 - PAD) * W, abs=1e-9)
+    assert utterance.end_time == pytest.approx(60 * W, abs=1e-9)
+
+
+def test_speech_right_after_an_end_needs_the_full_min_speech_again():
+    first_end = 10 + 30 + END_AFTER
+    pattern = "." * 10 + "#" * 30 + "." * END_AFTER + "#" * 20 + "." * 30
+    events, _ = segment(from_windows(pattern))
+
+    starts = [i for i, e in events if type(e).__name__ == "Started"]
+    assert starts == [10 + MIN_SPEECH - 1, first_end + MIN_SPEECH - 1]
+    second = [e for _, e in events if type(e).__name__ == "Ended"][1].utterance
+    assert len(second.audio) == (PAD + 20 + PAD) * WINDOW  # pre-roll is the old utterance's tail
+
+
+def test_forced_cut_loses_no_speech_window():
+    pattern = "." * 5 + "#" * (MAX_SPEECH + 40) + "." * 30
+    events, _ = segment(from_windows(pattern))
+
+    ended = [e for _, e in events if type(e).__name__ == "Ended"]
+    assert ended[0].forced
+    total = ended[0].utterance.speech_seconds + ended[1].utterance.speech_seconds
+    assert total == pytest.approx((MAX_SPEECH + 40) * W, abs=1e-9)
+
+
+def test_a_fresh_segmenter_is_idle_and_empty():
+    seg = Segmenter()
+
+    assert (seg.active, seg.uid, seg.time, seg.speech_seconds, seg.silence_seconds) == (False, 0, 0.0, 0.0, 0.0)
+    assert len(seg.audio()) == 0

@@ -48,3 +48,14 @@ def test_whisper_uses_the_cache_and_downloads_only_when_missing():
     assert whisper_path("org/model", download=cached) == "/cache/snapshot"
     assert whisper_path("org/model", download=missing) == "/downloaded/snapshot"
     assert calls == [("org/model", True), ("org/model", True), ("org/model", False)]
+
+
+def test_model_path_and_nested_cache(tmp_path):
+    from nunchi_ears.models import model_path
+
+    assert model_path("vad", tmp_path).name == "silero_vad_v5.onnx"
+    source = tmp_path / "m.onnx"
+    source.write_bytes(b"x")
+    cache = tmp_path / "deep" / "cache"
+
+    assert ensure_model("m", cache, {"m": ("m.onnx", source.as_uri(), None)}).read_bytes() == b"x"
