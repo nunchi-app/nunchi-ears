@@ -66,8 +66,9 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
   ids, so ids are not always in increasing order.
 - **Partials and finals** share an id. A final that is filtered out after a partial was shown sends
   `{"type":"drop","id":…}`.
-- **Close codes**: 1008 after `auth` or `bad_request`, 1000 after `replaced`, `bye`, or a ping timeout,
-  1009 for a frame over 64 KB.
+- **Close codes**: 1008 after `auth` or `bad_request`, 1011 after `internal`, 1000 after `replaced`,
+  `bye`, or a ping timeout, 1009 for a frame over 64 KB. A failed decode on the GPU worker is logged and
+  skipped; it does not end the connection.
 - `bye` closes the open utterance and sends its final before the socket closes.
 - A failed hello (wrong token, bad fields, binary first) never replaces the connected client.
 
@@ -97,7 +98,8 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
    repetition loops (a 1–4 token run repeated 3+ times, when collapsing removes over half the tokens);
    and speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive).
 7. Speakers: CAM++ embeddings from 1 s of speech or more (shorter segments inherit the previous speaker
-   across a gap under 0.5 s, otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.35, ≥ 2 s and fewer
+   across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split cut;
+   otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.35, ≥ 2 s and fewer
    than `maxSpeakers`; in between, the best match without learning. Learning needs a single-speaker piece
    of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. A segment that
    joins two speakers (both ≥ 0.55) merges them into the older label and sends `speakers`. The owner is
