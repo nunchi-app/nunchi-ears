@@ -11,7 +11,7 @@ from mlx_whisper.load_models import load_model
 from mlx_whisper.tokenizer import get_tokenizer
 
 from .filters import script_ok
-from .models import WHISPER_REPO
+from .models import whisper_path
 
 log = logging.getLogger(__name__)
 
@@ -33,8 +33,8 @@ class Hypothesis(NamedTuple):
 class WhisperASR:
     """mlx-whisper with precomputed encoder features reused across decodes."""
 
-    def __init__(self, repo: str = WHISPER_REPO):
-        self.model = load_model(repo, dtype=mx.float16)
+    def __init__(self):
+        self.model = load_model(whisper_path(), dtype=mx.float16)
         self.tokenizer = get_tokenizer(True, num_languages=self.model.num_languages)
 
     def encode(self, audio: np.ndarray) -> mx.array:

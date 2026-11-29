@@ -6,7 +6,10 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
-WHISPER_REPO = "mlx-community/whisper-large-v3-turbo"  # fetched by mlx-whisper into ~/.cache/huggingface
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+
+WHISPER_REPO = "mlx-community/whisper-large-v3-turbo"  # lives in ~/.cache/huggingface
 CACHE = Path(os.environ.get("NUNCHI_EARS_CACHE", "~/.cache/nunchi-ears")).expanduser()
 _RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 
@@ -24,6 +27,15 @@ MODELS = {
         "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
     ),
 }
+
+
+def whisper_path(repo: str = WHISPER_REPO, download=snapshot_download) -> str:
+    """The cached Whisper snapshot; only the first run goes online."""
+    try:
+        return download(repo, local_files_only=True)
+    except LocalEntryNotFoundError:
+        print(f"Downloading {repo} (about 1.6 GB) ...", flush=True)
+        return download(repo)
 
 
 def model_path(name: str, cache: Path = CACHE) -> Path:

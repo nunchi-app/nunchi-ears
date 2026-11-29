@@ -1,7 +1,9 @@
 import io
 import tarfile
 
-from nunchi_ears.models import ensure_model
+from huggingface_hub.errors import LocalEntryNotFoundError
+
+from nunchi_ears.models import ensure_model, whisper_path
 
 
 def test_downloads_plain_files_and_extracts_tar_members_once(tmp_path):
@@ -28,3 +30,21 @@ def test_downloads_plain_files_and_extracts_tar_members_once(tmp_path):
     assert seg.read_bytes() == b"seg-bytes"
     assert ensure_model("vad", cache, models) == vad
     assert sorted(p.name for p in cache.iterdir()) == ["seg.onnx", "vad.onnx"]
+
+
+def test_whisper_uses_the_cache_and_downloads_only_when_missing():
+    calls = []
+
+    def cached(repo, local_files_only=False):
+        calls.append((repo, local_files_only))
+        return "/cache/snapshot"
+
+    def missing(repo, local_files_only=False):
+        calls.append((repo, local_files_only))
+        if local_files_only:
+            raise LocalEntryNotFoundError("not cached")
+        return "/downloaded/snapshot"
+
+    assert whisper_path("org/model", download=cached) == "/cache/snapshot"
+    assert whisper_path("org/model", download=missing) == "/downloaded/snapshot"
+    assert calls == [("org/model", True), ("org/model", True), ("org/model", False)]

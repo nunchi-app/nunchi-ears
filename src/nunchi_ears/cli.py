@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import io
 import logging
+import signal
 from urllib.parse import urlencode
 
 import numpy as np
@@ -76,6 +77,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     token = load_or_create_token(rotate=args.rotate_token)
     engine = build_engine()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # stop the tunnel on kill, as on Ctrl+C
     try:
         asyncio.run(serve(args, engine, token))
     except KeyboardInterrupt:
