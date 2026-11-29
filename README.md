@@ -99,8 +99,9 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
    and speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive).
 7. Speakers: CAM++ embeddings from 1 s of speech or more (shorter segments inherit the previous speaker
    across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split cut;
-   otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.35, ≥ 2 s and fewer
-   than `maxSpeakers`; in between, the best match without learning. Learning needs a single-speaker piece
+   otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.45, ≥ 2 s and fewer
+   than `maxSpeakers`; between 0.45 and 0.55, the best match without learning; under 0.45 when no new
+   speaker can be made, `null` (unknown), never the least unlike person. Learning needs a single-speaker piece
    of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. Speakers are
    never merged automatically: one mixed segment would join two people for the rest of the dinner (seen
    in a live run). If one person gets two labels, name both the same in the app. The owner is the cluster

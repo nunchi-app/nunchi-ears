@@ -8,7 +8,9 @@ import sherpa_onnx
 from .vad import SR
 
 JOIN = 0.55  # best score that joins a speaker
-NEW = 0.35  # best score under which a new speaker may be created
+# Under this best score a segment is someone new. CAM++ on the live-test voices: same voice 0.85-0.92,
+# different voices 0.0-0.39, so 0.35 kept a 0.36-0.39 voice inside another; retune on a real dinner.
+NEW = 0.45
 MIN_EMBED_S = 1.0  # shorter segments get no embedding
 NEW_MIN_S = 2.0
 LEARN_MIN_S = 1.5
@@ -90,7 +92,9 @@ class SpeakerRegistry:
             return best.label
         if best_score < NEW and seconds >= NEW_MIN_S and self.count < max_speakers:
             return self._create(embedding)
-        return best.label if best else None
+        # Close enough to someone: theirs, without learning. Unlike everyone and unable to be someone
+        # new (too short, or the table is full): unknown, never the least unlike person.
+        return best.label if best is not None and best_score >= NEW else None
 
     def record_language(self, label: str | None, language: str, probability: float, seconds: float):
         cluster = self._clusters.get(label)

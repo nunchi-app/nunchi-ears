@@ -31,28 +31,43 @@ def test_no_speaker_is_created_from_under_2_s_of_speech():
 
     assert reg.assign(A, seconds=1.9, max_speakers=5) is None
     reg.assign(A, seconds=2.0, max_speakers=5)
-    assert reg.assign(B, seconds=1.9, max_speakers=5) == "1"  # best match, not a new speaker
+    assert reg.assign(B, seconds=1.9, max_speakers=5) is None  # unknown: too short to be someone new
     assert reg.count == 1
+
+
+def test_a_short_segment_close_to_a_speaker_gets_that_speaker_without_learning():
+    reg = SpeakerRegistry()
+    reg.assign(A, seconds=3.0, max_speakers=5)
+
+    assert reg.assign(exactly(0.5), seconds=1.2, max_speakers=5) == "1"
+    assert reg.exemplars("1") == 1
+
+
+def test_a_different_voice_at_the_table_limit_is_unknown_rather_than_someone_else():
+    reg = SpeakerRegistry()
+    reg.assign(A, seconds=3.0, max_speakers=1)
+
+    assert reg.assign(B, seconds=3.0, max_speakers=1) is None
 
 
 def test_between_the_thresholds_the_best_match_is_assigned_without_learning():
     reg = SpeakerRegistry()
     reg.assign(A, seconds=3.0, max_speakers=5)
 
-    label = reg.assign(near(A, 0.45), seconds=3.0, max_speakers=5)
+    label = reg.assign(near(A, 0.5), seconds=3.0, max_speakers=5)
 
     assert label == "1"
     assert reg.exemplars("1") == 1
 
 
-def test_speaker_cap_assigns_the_best_existing_speaker():
+def test_at_the_speaker_cap_a_voice_close_to_someone_is_theirs():
     reg = SpeakerRegistry()
     reg.assign(A, seconds=3.0, max_speakers=2)
     reg.assign(B, seconds=3.0, max_speakers=2)
 
-    towards_c = (0.3 * B + 0.95 * C) / np.hypot(0.3, 0.95)  # 0.30 to B: would be a new speaker
+    towards_b = (0.5 * B + np.sqrt(0.75) * C)  # 0.50 to B: close, but not a join
 
-    label = reg.assign(towards_c, seconds=3.0, max_speakers=2)
+    label = reg.assign(towards_b, seconds=3.0, max_speakers=2)
 
     assert label == "2"
     assert reg.count == 2
@@ -179,12 +194,13 @@ def test_a_score_of_exactly_0_55_joins_and_matches():
     assert reg.exemplars("1") == 2  # joined and learned, not merely the best match
 
 
-def test_a_score_of_exactly_0_35_is_not_a_new_speaker():
+def test_a_score_of_exactly_0_45_is_not_a_new_speaker_but_just_under_is():
     reg = SpeakerRegistry()
     reg.assign(A, seconds=3.0, max_speakers=5)
 
-    assert reg.assign(exactly(0.35), seconds=3.0, max_speakers=5) == "1"
+    assert reg.assign(exactly(0.45), seconds=3.0, max_speakers=5) == "1"
     assert reg.count == 1
+    assert reg.assign(exactly(0.44), seconds=3.0, max_speakers=5) == "2"
 
 
 def test_embeddings_are_normalised_before_scoring():
