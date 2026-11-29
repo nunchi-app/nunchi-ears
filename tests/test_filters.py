@@ -1,0 +1,102 @@
+"""Hangul checks and the hallucination guard (§8.5, §8.6) with fixtures."""
+
+import pytest
+
+from nunchi_ears.filters import collapse_loops, hallucination, hangul_ratio, script_ok
+
+
+@pytest.mark.parametrize(
+    "text, ratio",
+    [
+        ("안녕하세요", 1.0),
+        ("Hello", 0.0),
+        ("네, OK", 1 / 3),
+        ("...!", 0.0),
+        ("오늘 iPhone 샀어요", 5 / 11),
+    ],
+)
+def test_hangul_ratio_counts_letters_only(text, ratio):
+    assert hangul_ratio(text) == pytest.approx(ratio)
+
+
+@pytest.mark.parametrize(
+    "text, lang, ok",
+    [
+        ("오늘 저녁 맛있었어요", "ko", True),
+        ("오늘 TV 봤어요", "ko", True),  # 5 of 7 letters
+        ("오늘 Netflix 봤어요", "ko", False),  # 5 of 12
+        ("Thank you so much", "ko", False),
+        ("Thank you so much", "en", True),
+        ("Teşekkür ederim", "tr", True),
+        ("아버지, thank you", "en", False),
+        ("아버지 맛있었어요", "tr", False),
+    ],
+)
+def test_script_checks(text, lang, ok):
+    assert script_ok(text, lang) is ok
+
+
+def test_ko_needs_at_least_60_percent_hangul():
+    assert script_ok("가나다abc", "ko") is False  # 50 %
+    assert script_ok("가나다ab", "ko") is True  # 60 %
+
+
+GOOD = {"avg_logprob": -0.3, "no_speech_prob": 0.05}
+
+
+def guard(text, seconds, tokens=None, **scores):
+    return hallucination(text, tokens or text.split(), seconds, **{**GOOD, **scores})
+
+
+@pytest.mark.parametrize(
+    "text, seconds, scores, reason",
+    [
+        ("오늘 저녁 정말 맛있었어요", 2.0, {}, None),
+        ("Thank you so much for dinner", 2.0, {}, None),
+        ("", 2.0, {}, "empty"),
+        (" ... ", 2.0, {}, "empty"),
+        # no-speech rule needs both conditions
+        ("오늘 저녁 정말 맛있었어요", 2.0, {"no_speech_prob": 0.7, "avg_logprob": -1.2}, "silence"),
+        ("오늘 저녁 정말 맛있었어요", 2.0, {"no_speech_prob": 0.7, "avg_logprob": -0.5}, None),
+        ("오늘 저녁 정말 맛있었어요", 2.0, {"no_speech_prob": 0.3, "avg_logprob": -1.2}, None),
+        # blocklist drops only when unsure or short
+        ("시청해 주셔서 감사합니다", 2.0, {"avg_logprob": -0.8}, "blocklist"),
+        ("시청해 주셔서 감사합니다", 1.2, {}, "blocklist"),
+        ("시청해 주셔서 감사합니다", 2.0, {}, None),
+        ("구독과 좋아요 부탁드립니다", 1.4, {}, "blocklist"),
+        ("MBC 뉴스 김철수입니다", 1.4, {}, "blocklist"),
+        ("Thanks for watching!", 1.4, {}, "blocklist"),
+        ("Subtitles by the Amara.org community", 3.0, {"avg_logprob": -0.9}, "blocklist"),
+        ("자, 이제 영상 통화하자", 2.0, {}, None),
+        # too many syllables or words per second of speech
+        ("가나다라마바사아자차카타파하", 1.0, {}, "rate"),
+        ("가나다라마바사아자차", 1.0, {}, None),
+        ("one two three four five six", 1.0, {}, "rate"),
+        ("one two three four five", 1.0, {}, None),
+        # short phrases survive only with low no-speech and at least 0.4 s
+        ("네", 0.5, {"no_speech_prob": 0.1}, None),
+        ("감사합니다", 0.8, {"no_speech_prob": 0.3}, None),
+        ("네", 0.5, {"no_speech_prob": 0.45}, "short"),
+        ("네", 0.3, {"no_speech_prob": 0.1}, "short"),
+        ("네", 1.0, {"no_speech_prob": 0.45}, None),
+    ],
+)
+def test_hallucination_guard(text, seconds, scores, reason):
+    assert guard(text, seconds, **scores) == reason
+
+
+def test_repetition_loops_are_dropped_when_collapsing_removes_over_half():
+    looped = "아 그래 그래 그래 그래 그래 그래".split()
+    assert guard(" ".join(looped), 4.0) == "loop"
+
+
+def test_short_repeats_and_real_text_are_kept():
+    assert guard("정말 정말 맛있었어요 진짜로 오늘 저녁", 3.0) is None  # run of 2 < 3
+    assert guard("네 네 네 알겠어요 내일 아침 일찍 갈게요 걱정 마세요", 4.0) is None  # removes 2 of 10
+
+
+def test_collapse_handles_multi_token_runs():
+    assert collapse_loops([1, 2, 1, 2, 1, 2, 3]) == [1, 2, 3]
+    assert collapse_loops([5, 6, 7, 8] * 3 + [9]) == [5, 6, 7, 8, 9]
+    assert collapse_loops([1, 1, 2, 2]) == [1, 1, 2, 2]
+    assert collapse_loops([]) == []
