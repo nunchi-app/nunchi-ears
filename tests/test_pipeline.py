@@ -286,7 +286,7 @@ def test_closed_stream_ignores_audio_and_queued_jobs():
 
 
 def test_turkish_owner_with_korean_family():
-    engine, stream, messages = make(languages=("en", "tr", "ko"))
+    engine, stream, messages = make(languages=("ko", "tr", "en"))
 
     feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0)]))
 

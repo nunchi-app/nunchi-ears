@@ -1,6 +1,7 @@
 """Whisper decoding: one encoder pass, restricted language choice, dual decode (§8.5)."""
 
 import logging
+import math
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -18,6 +19,10 @@ log = logging.getLogger(__name__)
 SURE = 0.8  # below this top language probability, decode both candidates
 SHORT_S = 1.0  # ... and always for speech shorter than this
 PRIOR_WEIGHT = 0.15
+# In a dual decode, Whisper's per-token confidence alone picks fluent nonsense in the wrong language
+# ("아니, 괜찮아." → "Annie, Quentana."); the language evidence (detection mixed with the speaker's
+# history) counts too, in log space.
+LANGUAGE_WEIGHT = 0.5
 RETRY_TEMPERATURE = 0.4
 
 
@@ -72,6 +77,10 @@ def _mix(probs: dict, prior: dict | None) -> dict:
     return {lang: (1 - PRIOR_WEIGHT) * p + PRIOR_WEIGHT * prior.get(lang, 0.0) for lang, p in probs.items()}
 
 
+def _score(hyp: Hypothesis, probs: dict) -> float:
+    return hyp.avg_logprob + LANGUAGE_WEIGHT * math.log(max(probs[hyp.language], 1e-6))
+
+
 def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None = None):
     """Final decode. Returns (hypothesis or None, probability of its language)."""
     features = asr.encode(audio)
@@ -81,7 +90,7 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     candidates = (decode_with_fallback(asr, features, lang) for lang in ranked)
     valid = (h for h in candidates if script_ok(h.text, h.language))
     if probs[ranked[0]] < SURE or speech_seconds < SHORT_S:  # one language: max of one
-        best = max(valid, key=lambda h: h.avg_logprob, default=None)
+        best = max(valid, key=lambda h: _score(h, probs), default=None)
     else:
         best = next(valid, None)
     return best, (probs[best.language] if best else 0.0)

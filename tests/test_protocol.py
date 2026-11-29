@@ -3,9 +3,10 @@ import pytest
 from nunchi_ears.protocol import Hello, ProtocolError, parse_hello
 
 
-def test_family_language_is_ko_or_else_the_first():
-    assert Hello(48000, ("en", "ko", "tr")).guest_language == "ko"
+def test_family_language_is_the_first_entry():
+    assert Hello(48000, ("ko", "en", "tr")).guest_language == "ko"
     assert Hello(48000, ("ja", "en")).guest_language == "ja"
+    assert Hello(48000, ("ko", "en", "tr")).owner_languages == ("en", "tr")
     assert Hello(48000, ("ja", "en", "tr")).owner_languages == ("en", "tr")
 
 

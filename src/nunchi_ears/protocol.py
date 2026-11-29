@@ -34,8 +34,8 @@ class Hello:
 
     @property
     def guest_language(self) -> str:
-        """The family's language: `ko` when present, otherwise the first listed."""
-        return "ko" if "ko" in self.languages else self.languages[0]
+        """The family's language is listed first; the rest are the owner's (the PWA sends them in that order)."""
+        return self.languages[0]
 
     @property
     def owner_languages(self) -> tuple[str, ...]:

@@ -38,8 +38,8 @@ def test_confident_long_speech_decodes_once_with_one_encoder_pass():
     assert asr.encodes == 1 and asr.decodes == [("ko", 0.0)]
 
 
-def test_uncertain_language_decodes_both_and_keeps_the_better_logprob():
-    asr = FakeASR({"ko": 0.6, "en": 0.4}, {"ko": KO._replace(avg_logprob=-0.5), "en": EN})
+def test_uncertain_language_decodes_both_and_keeps_the_clearly_better_decode():
+    asr = FakeASR({"ko": 0.6, "en": 0.4}, {"ko": KO._replace(avg_logprob=-0.8), "en": EN})
 
     hyp, prob = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
@@ -53,6 +53,33 @@ def test_speech_under_1_s_always_decodes_both():
     hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
 
     assert hyp == KO and len(asr.decodes) == 2
+
+
+ANIYO = Hypothesis("아니, 괜찮아.", (7, 8), "ko", -0.6, 0.02, 1.0)
+ANNIE = Hypothesis("Annie, Quentana.", (9, 10), "en", -0.45, 0.02, 1.0)
+
+
+def test_a_short_korean_phrase_is_not_swapped_for_an_english_transliteration():
+    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": ANIYO, "en": ANNIE})
+
+    hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
+
+    assert hyp == ANIYO
+
+
+def test_the_speakers_language_history_tips_a_close_call():
+    close = FakeASR({"ko": 0.5, "en": 0.5}, {"ko": ANIYO._replace(avg_logprob=-0.5), "en": ANNIE})
+
+    assert transcribe(close, "audio", 0.8, ("ko", "en"))[0].language == "en"
+    assert transcribe(close, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0})[0].language == "ko"
+
+
+def test_clearly_english_speech_still_wins_over_a_korean_history():
+    asr = FakeASR({"ko": 0.3, "en": 0.7}, {"ko": KO._replace(avg_logprob=-1.2), "en": EN._replace(avg_logprob=-0.2)})
+
+    hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0})
+
+    assert hyp.language == "en"
 
 
 def test_dual_decode_skips_a_candidate_with_the_wrong_script():

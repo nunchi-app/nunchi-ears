@@ -59,7 +59,7 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
 (§7), plus these clarifications:
 
 - **Guest and owner languages.** `languages` carries the family's language and the owner's. The family's
-  language is `ko` when present, otherwise the first entry; every other entry is an owner language. Only
+  language is the first entry (the PWA sends it first); every other entry is an owner language. Only
   the owner cluster gets `role: "owner"`.
 - **Ids** are unique for the life of the server process (the `session`), not per connection. A long
   utterance split at a speaker change keeps its live caption's id for the first part; later parts get new
