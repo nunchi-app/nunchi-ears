@@ -128,6 +128,13 @@ def test_dinner_clip_end_to_end(tmp_path):
     for _, m in received:
         if m["type"] == "drop":
             print("  drop", m)
+    first_partial = {}
+    for t, m in received:
+        if m["type"] == "segment" and not m["final"]:
+            first_partial.setdefault(m["id"], t)
+    leads = [start + end - first_partial[m["id"]] for (_, m), end in zip(finals, ends) if m["id"] in first_partial]
+    print(f"live captions: {len(leads)} of {len(finals)} lines had a partial, shown "
+          + ", ".join(f"{lead:.1f}" for lead in leads) + " s before the line ended")
     print(f"latency p50={np.percentile(latencies, 50):.2f}s p95={np.percentile(latencies, 95):.2f}s "
           f"max={max(latencies):.2f}s")
     print(f"peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30:.2f} GiB, "
