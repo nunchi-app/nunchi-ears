@@ -1,0 +1,82 @@
+"""`nunchi-ears`: start the server and the optional tunnel, print the pairing details."""
+
+import argparse
+import asyncio
+import io
+import logging
+from urllib.parse import urlencode
+
+import numpy as np
+import qrcode
+
+from .auth import load_or_create_token
+from .server import DEFAULT_ORIGINS, PORT, EarsServer
+from .tunnel import start_tunnel
+
+PWA_URL = "https://nunchi-app.github.io/nunchi/"
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="nunchi-ears", description="Live speech recognition for Nunchi.")
+    parser.add_argument("--port", type=int, default=PORT, help=f"local port (default {PORT})")
+    parser.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
+                        help="also accept WebSocket connections from this Origin (repeatable)")
+    parser.add_argument("--rotate-token", action="store_true", help="replace the pairing token")
+    return parser.parse_args(argv)
+
+
+def pairing_link(url: str, token: str) -> str:
+    return f"{PWA_URL}#{urlencode({'ears': url, 'token': token})}"
+
+
+def banner(url: str, token: str) -> str:
+    link = pairing_link(url, token)
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(link)
+    out = io.StringIO()
+    qr.print_ascii(out=out, invert=True)
+    note = "" if url.startswith("wss://") else (
+        "Note: the PWA only accepts wss:// URLs; install cloudflared for a tunnel.\n")
+    return f"\nURL:    {url}\nToken:  {token}\nPairing link:\n  {link}\n{note}\n{out.getvalue()}"
+
+
+def build_engine():
+    """Load (and on first run download) every model, and warm up Whisper."""
+    from .asr import WhisperASR
+    from .diarize import Diarizer
+    from .models import ensure_model
+    from .pipeline import Engine
+    from .speakers import CamppEmbedder
+    from .vad import SR, SileroGate
+
+    print("Loading models (the first run downloads about 1.7 GB) ...", flush=True)
+    vad, speaker, segmentation = (ensure_model(name) for name in ("vad", "speaker", "segmentation"))
+    asr = WhisperASR()
+    asr.decode(asr.encode(np.zeros(SR, np.float32)), "en", 0.0)  # compile the Metal kernels now
+    return Engine(asr, lambda: SileroGate(vad), CamppEmbedder(speaker), Diarizer(segmentation, speaker))
+
+
+async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
+    """Run until `stop` (an awaitable) completes; forever by default."""
+    server = EarsServer(engine, token, origins=[*DEFAULT_ORIGINS, *args.allow_origin])
+    async with server.serve(port=args.port) as ws_server:
+        port = ws_server.sockets[0].getsockname()[1]
+        proc, url = await asyncio.to_thread(tunnel, port) or (None, None)
+        try:
+            ws_url = "wss://" + url.removeprefix("https://") if url else f"ws://127.0.0.1:{port}"
+            print(banner(ws_url, token), flush=True)
+            await (stop or asyncio.get_running_loop().create_future())
+        finally:
+            if proc:
+                proc.terminate()
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    token = load_or_create_token(rotate=args.rotate_token)
+    engine = build_engine()
+    try:
+        asyncio.run(serve(args, engine, token))
+    except KeyboardInterrupt:
+        print("\nStopped.")
