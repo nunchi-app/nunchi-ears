@@ -216,13 +216,13 @@ class AudioStream:
         log.debug("final %s: waited %.2f s", state.seg_id, _now() - queued)
         for i, piece in enumerate(self._pieces(utterance)):
             seg_id = state.seg_id if i == 0 else self._engine.next_id()
-            segment, merges = self._final_piece(seg_id, piece, after_turn=i > 0)
-            messages = [{"type": "speakers", "merge": merges}] if merges else []
+            segment = self._final_piece(seg_id, piece, after_turn=i > 0)
             if segment:
-                messages.append(segment)
+                yield [segment]
             elif i == 0 and state.partial_shown:
-                messages.append({"type": "drop", "id": seg_id})
-            yield messages
+                yield [{"type": "drop", "id": seg_id}]
+            else:
+                yield []
 
     def _pieces(self, utterance: Utterance) -> list[_Piece]:
         audio = peak_normalise(utterance.audio)
@@ -236,9 +236,9 @@ class AudioStream:
         t0 = utterance.start_time
         return [_Piece(audio[int(s * SR):int(e * SR)], speech, t0 + s, t0 + e) for s, e, speech in pieces]
 
-    def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool) -> tuple[dict | None, dict]:
+    def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool) -> dict | None:
         registry = self._engine.registry
-        speaker, merges = self._speaker(piece, after_turn)
+        speaker = self._speaker(piece, after_turn)
         prior = registry.prior(speaker, self._hello.languages)
         hyp, probability = transcribe(self._engine.asr, piece.audio, piece.speech_seconds,
                                       self._hello.languages, prior)
@@ -247,17 +247,17 @@ class AudioStream:
         log.debug("piece %s: %.2f s of speech, speaker %s", seg_id, piece.speech_seconds, speaker)
         if reason:
             log.info("dropped segment %s (%s): %r", seg_id, reason, hyp and hyp.text)
-            return None, merges
+            return None
         # shortcut: a speculative final that is later cancelled has already voted; harmless, same speaker
         registry.record_language(speaker, hyp.language, probability, piece.speech_seconds)
         self._last_speaker, self._last_end = speaker, piece.end
         role = registry.role(speaker, self._hello.owner_languages)
-        return segment_message(seg_id, registry.resolve(speaker), role, hyp.language, hyp.text, True), merges
+        return segment_message(seg_id, speaker, role, hyp.language, hyp.text, True)
 
-    def _speaker(self, piece: _Piece, after_turn: bool) -> tuple[str | None, dict]:
+    def _speaker(self, piece: _Piece, after_turn: bool) -> str | None:
         """Too short to embed: keep the previous speaker unless the turn split just changed it."""
         registry = self._engine.registry
         if piece.speech_seconds < MIN_EMBED_S:
-            previous = None if after_turn else registry.resolve(self._last_speaker)
-            return inherited_speaker(piece.start - self._last_end, previous), {}
+            previous = None if after_turn else self._last_speaker
+            return inherited_speaker(piece.start - self._last_end, previous)
         return registry.assign(self._engine.embedder(piece.audio), piece.speech_seconds, self._hello.max_speakers)

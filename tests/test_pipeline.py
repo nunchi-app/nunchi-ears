@@ -236,7 +236,7 @@ def test_without_a_diarizer_back_to_back_turns_stay_one_segment():
     assert len(finals(messages)) == 1
 
 
-def test_a_segment_matching_two_speakers_merges_them_first():
+def test_a_segment_matching_two_speakers_keeps_them_apart():
     engine, stream, messages = make()
     feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0), tone(2.5, 600), silence(1.0)]))
     engine.embedder = lambda audio: (AXES[0] + AXES[2]) / np.sqrt(2)
@@ -244,10 +244,9 @@ def test_a_segment_matching_two_speakers_merges_them_first():
 
     feed(stream, engine, np.concatenate([tone(2.5, 300), silence(1.0)]))
 
-    kinds = [m["type"] for m in messages if m["type"] != "segment" or m["final"]]
-    assert kinds == ["speakers", "segment"]
-    assert messages[-2] == {"type": "speakers", "merge": {"2": "1"}}
+    assert [m["type"] for m in messages if m["type"] != "segment" or m["final"]] == ["segment"]
     assert messages[-1]["speaker"] == "1"
+    assert engine.registry.count == 2
 
 
 def test_utterance_over_8_s_is_cut_into_two_finals():
@@ -439,7 +438,7 @@ def test_exactly_1_s_of_speech_is_embedded_rather_than_inherited():
     engine.registry.assign(AXES[1], seconds=3.0, max_speakers=5)
     stream._last_speaker, stream._last_end = "1", 20.0
 
-    speaker, _ = stream._speaker(_Piece(tone16(1.3, 440), 1.0, start=20.1, end=21.1), after_turn=False)
+    speaker = stream._speaker(_Piece(tone16(1.3, 440), 1.0, start=20.1, end=21.1), after_turn=False)
 
     assert speaker == "2"
 

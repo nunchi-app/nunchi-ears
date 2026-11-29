@@ -54,11 +54,15 @@ class _Cluster:
 
 
 class SpeakerRegistry:
-    """Greedy clustering with two thresholds, duration gates, exemplars and merges."""
+    """Greedy clustering with two thresholds, duration gates and exemplars.
+
+    Clusters never merge on their own: one mixed or ambiguous segment would otherwise join two people
+    for the rest of the dinner (seen in a live run: everyone collapsed into one label). A person who
+    gets two labels costs one extra rename; two people under one label cost wrong captions.
+    """
 
     def __init__(self):
         self._clusters: dict[str, _Cluster] = {}
-        self._aliases: dict[str, str] = {}
         self._next = 1
 
     @property
@@ -71,45 +75,31 @@ class SpeakerRegistry:
     def score(self, label: str, embedding) -> float:
         return self._clusters[label].score(_unit(embedding))
 
-    def resolve(self, label: str | None) -> str | None:
-        while label in self._aliases:
-            label = self._aliases[label]
-        return label
-
     def match(self, embedding) -> str | None:
         """Join-only lookup for partials: never creates or learns."""
         ranked = self._ranked(_unit(embedding))
         return ranked[0][1].label if ranked and ranked[0][0] >= JOIN else None
 
-    def assign(self, embedding, seconds: float, max_speakers: int) -> tuple[str | None, dict[str, str]]:
-        """Return (label, merges {absorbed: survivor}) for one segment's embedding.
-
-        Segments are single-speaker by construction: the turn split cuts at speaker changes.
-        """
+    def assign(self, embedding, seconds: float, max_speakers: int) -> str | None:
+        """The speaker label for one segment's embedding (None when unknown and too short to start one)."""
         embedding = _unit(embedding)
-        (best_score, best), (second_score, second) = (self._ranked(embedding) + [(-1.0, None)] * 2)[:2]
+        (best_score, best), (second_score, _second) = (self._ranked(embedding) + [(-1.0, None)] * 2)[:2]
         if best_score >= JOIN:
-            clear_win = seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN
-            return self._join(best, embedding, clear_win, second if second_score >= JOIN else None)
+            if seconds >= LEARN_MIN_S and best_score - second_score >= LEARN_MARGIN:
+                best.learn(embedding)  # learn only from clear wins
+            return best.label
         if best_score < NEW and seconds >= NEW_MIN_S and self.count < max_speakers:
-            return self._create(embedding), {}
-        return (best.label if best else None), {}
-
-    def _join(self, best: _Cluster, embedding, learn: bool, twin: _Cluster | None):
-        """Join `best`; learn from clear wins; a segment that also joins `twin` merges the two."""
-        if learn:
-            best.learn(embedding)
-        merges = self._merge(best, twin) if twin else {}
-        return self.resolve(best.label), merges
+            return self._create(embedding)
+        return best.label if best else None
 
     def record_language(self, label: str | None, language: str, probability: float, seconds: float):
-        cluster = self._clusters.get(self.resolve(label))
+        cluster = self._clusters.get(label)
         if cluster and probability >= CONFIDENT_P and seconds >= CONFIDENT_S:
             cluster.votes[language] += 1
 
     def prior(self, label: str | None, languages) -> dict[str, float] | None:
         """Language history as a distribution, once the speaker has 3 confident utterances."""
-        cluster = self._clusters.get(self.resolve(label))
+        cluster = self._clusters.get(label)
         votes = cluster.votes if cluster else Counter()
         total = sum(votes[lang] for lang in languages)
         if total < PRIOR_AFTER:
@@ -117,7 +107,7 @@ class SpeakerRegistry:
         return {lang: votes[lang] / total for lang in languages}
 
     def role(self, label: str | None, owner_languages) -> str | None:
-        cluster = self._clusters.get(self.resolve(label))
+        cluster = self._clusters.get(label)
         if cluster is None:
             return None
         owner = self._owner(owner_languages)
@@ -141,13 +131,6 @@ class SpeakerRegistry:
         self._clusters[label] = _Cluster(label, embedding)
         return label
 
-    def _merge(self, a: _Cluster, b: _Cluster) -> dict[str, str]:
-        survivor, absorbed = sorted((a, b), key=lambda c: int(c.label))
-        survivor.exemplars = (survivor.exemplars + absorbed.exemplars)[-MAX_EXEMPLARS:]
-        survivor.votes += absorbed.votes
-        del self._clusters[absorbed.label]
-        self._aliases[absorbed.label] = survivor.label
-        return {absorbed.label: survivor.label}
 
 
 def _split_votes(cluster: _Cluster, owner_languages) -> tuple[int, int]:

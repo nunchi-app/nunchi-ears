@@ -54,7 +54,7 @@ Client → server: `{"type":"hello","token":"…","sampleRate":48000,"languages"
 within 5 s, then binary frames of Int16 little-endian mono PCM at `sampleRate` (at most 64 KB each),
 `{"type":"ping","t":…}` at least every 45 s, and `{"type":"bye"}` to finish.
 
-Server → client: `ready` (with the process's `session`), `segment`, `drop`, `speakers` (merges), `pong`,
+Server → client: `ready` (with the process's `session`), `segment`, `drop`, `pong`,
 and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close. Details as in the design
 (§7), plus these clarifications:
 
@@ -101,9 +101,10 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
    across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split cut;
    otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.35, ≥ 2 s and fewer
    than `maxSpeakers`; in between, the best match without learning. Learning needs a single-speaker piece
-   of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. A segment that
-   joins two speakers (both ≥ 0.55) merges them into the older label and sends `speakers`. The owner is
-   the cluster whose confident utterances are mostly in the owner's languages.
+   of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. Speakers are
+   never merged automatically: one mixed segment would join two people for the rest of the dinner (seen
+   in a live run). If one person gets two labels, name both the same in the app. The owner is the cluster
+   whose confident utterances are mostly in the owner's languages (`role`; the PWA routes by language).
 
 Clusters live as long as the server process (one dinner), so labels survive reconnects.
 
