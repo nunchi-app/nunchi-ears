@@ -37,7 +37,8 @@ def banner(url: str, token: str) -> str:
     out = io.StringIO()
     qr.print_ascii(out=out, invert=True)
     note = "" if url.startswith("wss://") else (
-        "Note: the PWA only accepts wss:// URLs; install cloudflared for a tunnel.\n")
+        "Note: no tunnel, so the phone cannot connect (the PWA only accepts wss:// URLs).\n"
+        "      Install cloudflared, or see the tunnel warnings above.\n")
     return f"\nURL:    {url}\nToken:  {token}\nPairing link:\n  {link}\n{note}\n{out.getvalue()}"
 
 

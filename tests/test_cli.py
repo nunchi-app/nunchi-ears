@@ -35,7 +35,10 @@ def test_banner_prints_url_token_link_and_a_qr_code():
 
 
 def test_banner_warns_when_there_is_no_wss_url():
-    assert "Note: the PWA only accepts wss://" in banner("ws://127.0.0.1:8765", "tok")
+    text = banner("ws://127.0.0.1:8765", "tok")
+
+    assert "the PWA only accepts wss:// URLs" in text
+    assert "Install cloudflared, or see the tunnel warnings above" in text
 
 
 class FakeStream:
