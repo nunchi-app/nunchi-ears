@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.client import connect
@@ -39,6 +41,28 @@ def test_banner_warns_when_there_is_no_wss_url():
 
     assert "the PWA only accepts wss:// URLs" in text
     assert "Install cloudflared, or see the tunnel warnings above" in text
+
+
+def test_record_flag_defaults_to_off():
+    assert parse_args([]).record is None
+
+
+def test_record_alone_uses_the_default_directory():
+    assert parse_args(["--record"]).record == os.path.expanduser("~/nunchi-recordings")
+
+
+def test_record_takes_a_directory():
+    assert parse_args(["--record", "/x"]).record == "/x"
+
+
+def test_banner_mentions_the_recording_directory_when_recording():
+    text = banner("wss://quiet-lamp.trycloudflare.com", "tok", record_dir=Path("/x/rec"))
+
+    assert "Recording to /x/rec (audio stays on this Mac; delete the files to remove it)." in text
+
+
+def test_banner_leaves_the_recording_line_out_by_default():
+    assert "Recording to" not in banner("wss://quiet-lamp.trycloudflare.com", "tok")
 
 
 class FakeStream:

@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import io
 import logging
+import os
 import signal
+from pathlib import Path
 from urllib.parse import urlencode
 
 import numpy as np
@@ -23,6 +25,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
                         help="also accept WebSocket connections from this Origin (repeatable)")
     parser.add_argument("--rotate-token", action="store_true", help="replace the pairing token")
+    parser.add_argument("--record", nargs="?", const=os.path.expanduser("~/nunchi-recordings"),
+                        default=None, metavar="DIR",
+                        help="record audio and events to DIR (default ~/nunchi-recordings)")
     return parser.parse_args(argv)
 
 
@@ -30,7 +35,7 @@ def pairing_link(url: str, token: str) -> str:
     return f"{PWA_URL}#{urlencode({'ears': url, 'token': token})}"
 
 
-def banner(url: str, token: str) -> str:
+def banner(url: str, token: str, record_dir: Path | None = None) -> str:
     link = pairing_link(url, token)
     qr = qrcode.QRCode(border=1)
     qr.add_data(link)
@@ -39,7 +44,9 @@ def banner(url: str, token: str) -> str:
     note = "" if url.startswith("wss://") else (
         "Note: no tunnel, so the phone cannot connect (the PWA only accepts wss:// URLs).\n"
         "      Install cloudflared, or see the tunnel warnings above.\n")
-    return f"\nURL:    {url}\nToken:  {token}\nPairing link:\n  {link}\n{note}\n{out.getvalue()}"
+    recording = (f"Recording to {record_dir} (audio stays on this Mac; delete the files to remove it).\n"
+                 if record_dir is not None else "")
+    return f"\nURL:    {url}\nToken:  {token}\n{recording}Pairing link:\n  {link}\n{note}\n{out.getvalue()}"
 
 
 def build_engine():
@@ -60,13 +67,14 @@ def build_engine():
 
 async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
     """Run until `stop` (an awaitable) completes; forever by default."""
-    server = EarsServer(engine, token, origins=[*DEFAULT_ORIGINS, *args.allow_origin])
+    record_dir = Path(args.record) if args.record else None
+    server = EarsServer(engine, token, origins=[*DEFAULT_ORIGINS, *args.allow_origin], record_dir=record_dir)
     async with server.serve(port=args.port) as ws_server:
         port = ws_server.sockets[0].getsockname()[1]
         proc, url = await asyncio.to_thread(tunnel, port) or (None, None)
         try:
             ws_url = "wss://" + url.removeprefix("https://") if url else f"ws://127.0.0.1:{port}"
-            print(banner(ws_url, token), flush=True)
+            print(banner(ws_url, token, record_dir), flush=True)
             await (stop or asyncio.get_running_loop().create_future())
         finally:
             if proc:

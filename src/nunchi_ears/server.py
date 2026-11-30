@@ -5,12 +5,14 @@ import hmac
 import json
 import logging
 import secrets
+from pathlib import Path
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from .auth import AuthThrottle
 from .protocol import MAX_FRAME_BYTES, Hello, ProtocolError, bad_request, parse_hello, parse_json
+from .recording import Recorder
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ class Connection:
     def __init__(self, ws):
         self.ws = ws
         self.stream = None
+        self.recorder: Recorder | None = None
         self._outbox: asyncio.Queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
         # Thread-safe and FIFO for every producer, including the GPU worker thread.
@@ -32,11 +35,18 @@ class Connection:
         self._sender = asyncio.create_task(self._send_loop())
 
     async def _send_loop(self):
-        while (msg := await self._outbox.get()) is not None:
-            try:
-                await self.ws.send(json.dumps(msg, ensure_ascii=False))
-            except ConnectionClosed:
-                return
+        # The recorder closes here, after the queue is drained, so the last finals reach the recording.
+        try:
+            while (msg := await self._outbox.get()) is not None:
+                if self.recorder is not None and msg.get("type") not in ("ready", "pong"):
+                    self.recorder.message(msg)
+                try:
+                    await self.ws.send(json.dumps(msg, ensure_ascii=False))
+                except ConnectionClosed:
+                    return
+        finally:
+            if self.recorder is not None:
+                self.recorder.close()
 
     async def end(self, msg: dict | None = None, code: int = 1000, reason: str = ""):
         """Send everything queued (then `msg`), and close."""
@@ -49,7 +59,7 @@ class Connection:
 
 class EarsServer:
     def __init__(self, pipeline, token: str, origins=DEFAULT_ORIGINS, throttle: AuthThrottle | None = None,
-                 hello_timeout: float = 5.0, ping_timeout: float = 45.0):
+                 hello_timeout: float = 5.0, ping_timeout: float = 45.0, record_dir: Path | None = None):
         self.pipeline = pipeline
         self.session = secrets.token_hex(4)  # per process: speaker labels survive reconnects
         self._token = token.encode()
@@ -57,6 +67,7 @@ class EarsServer:
         self._throttle = throttle or AuthThrottle()
         self._hello_timeout = hello_timeout
         self._ping_timeout = ping_timeout
+        self._record_dir = record_dir
         self._current: Connection | None = None
 
     def serve(self, host: str = HOST, port: int = PORT):
@@ -69,14 +80,22 @@ class EarsServer:
             return
         conn = Connection(ws)
         self._replace_current(conn)
-        conn.emit({"type": "ready", "session": self.session})
-        conn.stream = self.pipeline.open(hello, conn.emit)
+        recorder = None
+        if self._record_dir is not None:
+            recorder = Recorder.open(self._record_dir, self.session, hello.sample_rate)
+            conn.recorder = recorder
+        ready = {"type": "ready", "session": self.session}
+        if recorder is not None:
+            ready["recording"] = True
+        conn.emit(ready)
         try:
+            conn.stream = self.pipeline.open(hello, conn.emit)
             await self._receive(conn)
         except ConnectionClosed:
             pass
         finally:
-            conn.stream.close()
+            if conn.stream is not None:
+                conn.stream.close()
             if self._current is conn:
                 self._current = None
             conn.emit(None)
@@ -147,6 +166,8 @@ class EarsServer:
             if len(msg) % 2:
                 raise bad_request("audio frames are Int16: even length")
             conn.stream.feed(msg)
+            if conn.recorder is not None:
+                conn.recorder.audio(msg)
             return False
         data = parse_json(msg) or {}
         kind = data.get("type")

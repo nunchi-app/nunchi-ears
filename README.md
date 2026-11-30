@@ -3,7 +3,8 @@
 Local live speech recognition for the [Nunchi](https://nunchi-app.github.io/nunchi/) translator's
 Listen mode. It runs natively on an Apple Silicon Mac (Whisper on the GPU through MLX), listens to the
 dinner table through the phone's microphone, and sends live captions and final utterances, labelled by
-speaker, to the PWA over a WebSocket. Audio never leaves the Mac and is never written to disk.
+speaker, to the PWA over a WebSocket. Audio never leaves the Mac and, unless you pass `--record`, is never
+written to disk.
 
 ## Run it
 
@@ -31,8 +32,26 @@ Scan the QR code with the phone: the PWA opens Settings prefilled; nothing chang
 | `--port N` | Local port (default 8765). The server always binds 127.0.0.1; the tunnel is the only way in. |
 | `--allow-origin ORIGIN` | Also accept this browser Origin (repeatable). Defaults: `https://nunchi-app.github.io`, `http://localhost:5173`, `http://localhost:4173`. |
 | `--rotate-token` | Replace the token in `~/.config/nunchi-ears/token` (mode 0600). Old pairings stop working. |
+| `--record [DIR]` | Also record the session to DIR (default `~/nunchi-recordings`). Off by default. |
 
 Stop with Ctrl+C (the tunnel stops with it).
+
+## Recording (opt-in)
+
+Recording is off by default. Add `--record` to keep what the phone hears:
+
+```sh
+nunchi-ears --record                          # writes to ~/nunchi-recordings
+nunchi-ears --record /Volumes/disk/dinner     # or to a directory you choose
+```
+
+Each session gets two files named `YYYY-MM-DD_HHMMSS-<session>.wav` and `.jsonl`: the WAV is the raw
+16-bit mono audio the phone sent, and the JSONL is one line per caption event, each with `t`, the offset
+in seconds from the start. Files are created mode 0600 inside a directory mode 0700.
+
+While recording is on, the PWA shows a recording mark on both halves of the conversation. Nothing is
+uploaded: the audio and the log stay on this Mac. Delete the files (or the whole directory) to remove the
+recording. Recording a table means recording other people: ask everyone at the table before you start.
 
 ## Models
 

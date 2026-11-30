@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import wave
 
 import pytest
 from websockets.asyncio.client import connect
@@ -357,3 +358,61 @@ def test_pipeline_failure_is_an_internal_error():
 
     msg, code = run(scenario)
     assert (msg["code"], code) == ("internal", 1011)
+
+
+def test_recording_keeps_the_frames_and_the_segment_messages(tmp_path):
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            ready = await say_hello(ws)
+            await ws.send(b"\x01\x00" * 480)
+            partial = await recv_json(ws)
+            await ws.send(json.dumps({"type": "ping", "t": 1}))
+            pong = await recv_json(ws)
+            await ws.send(json.dumps({"type": "bye"}))
+            final = await recv_json(ws)
+            with pytest.raises(ConnectionClosed):
+                await ws.recv()
+        return ready, partial, pong, final
+
+    ready, partial, pong, final = run(scenario, record_dir=tmp_path)
+
+    assert set(ready) == {"type", "session", "recording"}
+    assert ready["recording"] is True
+    assert (partial["type"], final["type"]) == ("segment", "segment")
+    assert pong == {"type": "pong", "t": 1}
+
+    with wave.open(str(next(tmp_path.glob("*.wav"))), "rb") as recording:
+        assert (recording.getframerate(), recording.getnchannels()) == (48000, 1)
+        assert recording.readframes(recording.getnframes()) == b"\x01\x00" * 480
+
+    lines = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()]
+    assert [line["type"] for line in lines] == ["segment", "segment"]
+    assert [line["id"] for line in lines] == ["1", "99"]
+    assert [line["t"] for line in lines] == [0.01, 0.01]
+
+
+def test_without_record_dir_the_ready_has_no_recording_key_and_nothing_is_written(tmp_path):
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            ready = await say_hello(ws)
+            await ws.send(b"\x00\x00" * 10)
+            await recv_json(ws)
+            await ws.send(json.dumps({"type": "bye"}))
+            await recv_json(ws)
+        return ready
+
+    ready = run(scenario, record_dir=None)
+
+    assert "recording" not in ready
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failed_hello_creates_no_recording_files(tmp_path):
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await ws.send(json.dumps({**HELLO, "token": "nope"}))
+            await expect_error_then_close(ws, "auth")
+
+    run(scenario, record_dir=tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
