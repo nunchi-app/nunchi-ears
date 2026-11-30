@@ -12,6 +12,7 @@ _NEWS = re.compile("뉴스.*입니다")
 MIN_KO_HANGUL = 0.6
 MAX_SYLLABLES_PER_S = 10
 MAX_WORDS_PER_S = 5
+RATE_SLACK_S = 0.5  # VAD spans clip soft onsets and endings; short phrases get this much extra time
 SHORT_SPEECH_S = 1.0  # below this, a phrase must look like real speech
 SHORT_MIN_S = 0.4
 SHORT_MAX_NO_SPEECH = 0.4
@@ -54,8 +55,8 @@ def _blocklisted(text: str) -> bool:
 
 
 def _too_fast(text: str, seconds: float) -> bool:
-    return (len(_SYLLABLE.findall(text)) > MAX_SYLLABLES_PER_S * seconds
-            or len(_LATIN_WORD.findall(text)) > MAX_WORDS_PER_S * seconds)
+    return (len(_SYLLABLE.findall(text)) > MAX_SYLLABLES_PER_S * (seconds + RATE_SLACK_S)
+            or len(_LATIN_WORD.findall(text)) > MAX_WORDS_PER_S * (seconds + RATE_SLACK_S))
 
 
 def _silent(avg_logprob: float, no_speech_prob: float) -> bool:

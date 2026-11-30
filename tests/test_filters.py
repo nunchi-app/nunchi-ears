@@ -69,9 +69,9 @@ def guard(text, seconds, tokens=None, **scores):
         ("Subtitles by the Amara.org community", 3.0, {"avg_logprob": -0.9}, "blocklist"),
         ("자, 이제 영상 통화하자", 2.0, {}, None),
         # too many syllables or words per second of speech
-        ("가나다라마바사아자차카타파하", 1.0, {}, "rate"),
+        ("가나다라마바사아자차카타파하", 0.6, {}, "rate"),
         ("가나다라마바사아자차", 1.0, {}, None),
-        ("one two three four five six", 1.0, {}, "rate"),
+        ("one two three four five six", 0.6, {}, "rate"),
         ("one two three four five", 1.0, {}, None),
         # short phrases survive only with low no-speech and at least 0.4 s
         ("네", 0.5, {"no_speech_prob": 0.1}, None),
@@ -90,6 +90,23 @@ def guard(text, seconds, tokens=None, **scores):
 )
 def test_hallucination_guard(text, seconds, scores, reason):
     assert guard(text, seconds, **scores) == reason
+
+
+@pytest.mark.parametrize(
+    "text, seconds, reason",
+    [
+        ("Hello Yubin, how are you doing?", 1.0, None),
+        ("What kind of talking you want?", 1.0, None),
+        ("준비하는 중", 0.45, None),
+        ("".join(chr(0xAC00 + i * 37) for i in range(10)), 0.5, None),  # exactly at the limit
+        ("one two three four five", 0.5, None),  # exactly at the limit
+        ("".join(chr(0xAC00 + i * 37) for i in range(40)), 1.0, "rate"),
+        ("alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+         "kilo lima mike november oscar papa quebec romeo sierra tango", 1.0, "rate"),
+    ],
+)
+def test_rate_limit_allows_soft_onsets(text, seconds, reason):
+    assert hallucination(text, [0, 1, 2, 3], seconds, -0.2, 0.05) == reason
 
 
 def test_repetition_loops_are_dropped_when_collapsing_removes_over_half():
