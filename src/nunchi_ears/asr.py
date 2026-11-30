@@ -26,8 +26,8 @@ PRIOR_WEIGHT = 0.15
 LANGUAGE_WEIGHT = 0.5
 RETRY_TEMPERATURE = 0.4
 MIN_CTX_S = 8.0  # smallest encoder window, in seconds
-TOKENS_PER_S = 8
-TOKENS_BASE = 8
+TOKENS_PER_S = 15  # real fast Korean speech runs past 8 tokens per second
+TOKENS_BASE = 10
 RETRY_MIN_S = 1.0
 
 
@@ -147,7 +147,8 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     best, probability = _final(asr, asr.encode(audio), speech_seconds, languages, prior,
                                token_cap(speech_seconds))
     if best is not None and speech_seconds >= RETRY_MIN_S and (best.capped or _looping(best.tokens)):
-        log.info("trimmed decode looped (%.2f s of speech); redone with the full window", speech_seconds)
+        reason = "hit the token cap" if best.capped else "looped"
+        log.info("trimmed decode %s (%.2f s of speech); redone with the full window", reason, speech_seconds)
         best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior, None)
         return Transcript(best, probability, True)
     return Transcript(best, probability, False)

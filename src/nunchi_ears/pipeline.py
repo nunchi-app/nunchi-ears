@@ -14,7 +14,7 @@ from .asr import transcribe, transcribe_partial
 from .diarize import split_turns
 from .filters import hallucination
 from .protocol import Hello
-from .speakers import MIN_EMBED_S, SpeakerRegistry, inherited_speaker
+from .speakers import MIN_EMBED_S, SHORT_EMBED_S, SHORT_JOIN, SpeakerRegistry, inherited_speaker
 from .vad import SR, WINDOW, Ended, Resumed, Segmenter, Speculated, Started, Utterance
 from .worker import GpuWorker
 
@@ -266,8 +266,12 @@ class AudioStream:
         return segment_message(seg_id, speaker, role, hyp.language, hyp.text, True)
 
     def _speaker(self, piece: _Piece, after_turn: bool) -> str | None:
-        """Too short to embed: keep the previous speaker unless the turn split just changed it."""
+        """Short lines match a known voice strictly, else keep the previous speaker unless the turn split changed it."""
         registry = self._engine.registry
+        if SHORT_EMBED_S <= piece.speech_seconds < MIN_EMBED_S:
+            matched = registry.match(self._engine.embedder(piece.audio), SHORT_JOIN)
+            if matched is not None:
+                return matched
         if piece.speech_seconds < MIN_EMBED_S:
             previous = None if after_turn else self._last_speaker
             return inherited_speaker(piece.start - self._last_end, previous)

@@ -134,6 +134,15 @@ def test_match_for_partials_never_creates_or_learns():
     assert (reg.count, reg.exemplars("1")) == (1, 1)
 
 
+def test_match_with_a_custom_threshold_stays_join_only():
+    reg = SpeakerRegistry()
+    reg.assign(A, seconds=3.0, max_speakers=5)
+
+    assert reg.match(exactly(0.6), threshold=0.65) is None
+    assert reg.match(exactly(0.7), threshold=0.65) == "1"
+    assert (reg.count, reg.exemplars("1")) == (1, 1)
+
+
 def test_owner_is_the_cluster_with_confident_owner_language_utterances():
     reg = SpeakerRegistry()
     owner = reg.assign(A, seconds=3.0, max_speakers=5)

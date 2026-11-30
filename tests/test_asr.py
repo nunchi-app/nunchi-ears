@@ -1,5 +1,6 @@
 """Final-decode language policy (§8.5) with a scripted fake Whisper."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,7 @@ def test_confident_long_speech_decodes_once_with_one_encoder_pass():
     hyp, prob, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp == KO and prob == pytest.approx(0.95) and not retried
-    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 24)]
+    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 40)]
 
 
 def test_uncertain_language_decodes_both_and_keeps_the_clearly_better_decode():
@@ -55,7 +56,7 @@ def test_uncertain_language_decodes_both_and_keeps_the_clearly_better_decode():
     hyp, prob, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp.language == "en" and prob == pytest.approx(0.4)
-    assert asr.encodes == [False] and sorted(asr.decodes) == [("en", 0.0, 24), ("ko", 0.0, 24)]
+    assert asr.encodes == [False] and sorted(asr.decodes) == [("en", 0.0, 40), ("ko", 0.0, 40)]
 
 
 def test_speech_under_1_s_always_decodes_both():
@@ -139,7 +140,7 @@ def test_poor_decode_retries_at_temperature_0_4():
 
         hyp, _, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
-        assert hyp == retry and asr.decodes == [("ko", 0.0, 24), ("ko", 0.4, 24)]
+        assert hyp == retry and asr.decodes == [("ko", 0.0, 40), ("ko", 0.4, 40)]
 
 
 def test_no_retry_when_the_audio_is_silence():
@@ -148,7 +149,7 @@ def test_no_retry_when_the_audio_is_silence():
 
     transcribe(asr, "audio", 2.0, ("ko", "en"))
 
-    assert asr.decodes == [("ko", 0.0, 24)]
+    assert asr.decodes == [("ko", 0.0, 40)]
 
 
 def test_single_language_never_dual_decodes():
@@ -156,7 +157,7 @@ def test_single_language_never_dual_decodes():
 
     hyp, _, _ = transcribe(asr, "audio", 0.5, ("ko",))
 
-    assert hyp == KO and asr.decodes == [("ko", 0.0, 12)]
+    assert hyp == KO and asr.decodes == [("ko", 0.0, 17)]
 
 
 def test_partial_detects_then_reuses_the_locked_language():
@@ -166,7 +167,7 @@ def test_partial_detects_then_reuses_the_locked_language():
     second = transcribe_partial(asr, "audio", ("ko", "en"), locked="ko")
 
     assert (first.language, second.language) == ("en", "ko")
-    assert asr.decodes == [("en", 0.0, 8), ("ko", 0.0, 8)]
+    assert asr.decodes == [("en", 0.0, 10), ("ko", 0.0, 10)]
 
 
 def test_partial_with_the_wrong_script_keeps_the_language_but_no_text():
@@ -197,7 +198,7 @@ def test_exactly_0_8_and_exactly_1_s_count_as_sure_and_long():
 
     transcribe(asr, "audio", 1.0, ("ko", "en"))
 
-    assert asr.decodes == [("ko", 0.0, 16)]
+    assert asr.decodes == [("ko", 0.0, 25)]
 
 
 @pytest.mark.parametrize(
@@ -229,8 +230,8 @@ def test_cut_repeat_keeps_one_copy_of_a_repeated_sentence(tokens, cut):
     assert cut_repeat(tokens) == cut
 
 
-def test_token_cap_is_8_tokens_per_second_plus_8():
-    assert token_cap(2.0) == 24
+def test_token_cap_is_15_tokens_per_second_plus_10():
+    assert token_cap(2.0) == 40
 
 
 def test_transcribe_caps_the_first_decode_on_the_trimmed_window():
@@ -239,21 +240,21 @@ def test_transcribe_caps_the_first_decode_on_the_trimmed_window():
     hyp, prob, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp == KO and prob == pytest.approx(0.95) and not retried
-    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 24)]
+    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 40)]
 
 
 def test_a_capped_decode_with_1_s_of_speech_is_redone_with_the_full_window():
-    long = KO._replace(tokens=tuple(f"말{i}" for i in range(24)))  # 24 distinct words: no repeat to cut
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(2.0))))  # distinct words: no repeat
     asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": long})
 
     _, _, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert retried and asr.encodes == [False, True]
-    assert asr.decodes == [("ko", 0.0, 24), ("ko", 0.0, None)]
+    assert asr.decodes == [("ko", 0.0, 40), ("ko", 0.0, None)]
 
 
 def test_a_repeat_up_to_the_cap_that_cuts_cleanly_is_not_redone():
-    repeated = KO._replace(tokens=KO.tokens * 8)  # 24 tokens: the sentence 8 times
+    repeated = KO._replace(tokens=KO.tokens * 14)  # 42 tokens: the sentence 14 times, at the cap
 
     hyp, _, retried = transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": repeated}), "audio", 2.0, ("ko", "en"))
 
@@ -261,12 +262,28 @@ def test_a_repeat_up_to_the_cap_that_cuts_cleanly_is_not_redone():
 
 
 def test_a_capped_decode_under_1_s_of_speech_is_not_redone():
-    long = KO._replace(tokens=tuple(f"말{i}" for i in range(14)))
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(0.8))))
     asr = FakeASR({"ko": 1.0}, {"ko": long})
 
     hyp, _, retried = transcribe(asr, "audio", 0.8, ("ko",))
 
     assert hyp.capped and not retried and asr.encodes == [False]
+
+
+def test_the_retry_log_names_the_reason(caplog):
+    caplog.set_level(logging.INFO, logger="nunchi_ears.asr")
+    capped = KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(2.0))))
+    transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": capped}), "audio", 2.0, ("ko", "en"))
+
+    assert any("hit the token cap" in record.getMessage() for record in caplog.records)
+
+    caplog.clear()
+    looping = KO._replace(tokens=("말0",) + ("가", "나") * 8)  # no clean period: cut_repeat keeps it
+    transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": looping}), "audio", 2.0, ("ko", "en"))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("looped" in message for message in messages)
+    assert not any("hit the token cap" in message for message in messages)
 
 
 def test_a_clean_decode_is_not_redone():
@@ -283,7 +300,7 @@ def test_partial_caps_its_decode_and_cuts_a_repeated_sentence():
 
     hyp = transcribe_partial(asr, "audio", ("ko",), locked="ko")
 
-    assert asr.decodes == [("ko", 0.0, 8)]
+    assert asr.decodes == [("ko", 0.0, 10)]
     assert hyp.tokens == KO.tokens and hyp.text == KO.text
 
 
@@ -315,7 +332,7 @@ def test_window_frames_are_even_for_the_stride_2_encoder():
 
 
 def test_exactly_1_s_of_speech_is_long_enough_to_redo():
-    long = KO._replace(tokens=tuple(f"말{i}" for i in range(16)))
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(1.0))))
     asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": long})
 
     _, _, retried = transcribe(asr, "audio", 1.0, ("ko",))

@@ -454,6 +454,62 @@ def test_exactly_1_s_of_speech_is_embedded_rather_than_inherited():
     assert speaker == "2"
 
 
+def test_a_0_7_s_piece_matches_a_known_speaker_across_a_long_gap():
+    engine, stream, _ = make()
+    engine.registry.assign(AXES[0], seconds=3.0, max_speakers=5)
+    engine.registry.assign(AXES[1], seconds=3.0, max_speakers=5)
+    stream._last_speaker, stream._last_end = "1", 0.0  # long gap: inheritance alone would give None
+
+    speaker = stream._speaker(_Piece(tone16(0.7, 440), 0.7, start=20.0, end=20.7), after_turn=False)
+
+    assert speaker == "2"
+
+
+def test_a_0_7_s_piece_that_matches_nobody_inherits_the_previous_speaker():
+    engine, stream, _ = make()
+    engine.registry.assign(AXES[0], seconds=3.0, max_speakers=5)
+    stream._last_speaker, stream._last_end = "1", 20.0
+
+    speaker = stream._speaker(_Piece(tone16(0.7, 600), 0.7, start=20.1, end=20.8), after_turn=False)
+
+    assert speaker == "1"
+
+
+def test_a_0_3_s_piece_is_never_embedded():
+    engine, stream, _ = make()
+    embedded = []
+    engine.embedder = lambda audio: embedded.append(audio) or AXES[0]
+    stream._last_speaker, stream._last_end = "1", 20.0
+
+    speaker = stream._speaker(_Piece(tone16(0.3, 600), 0.3, start=20.1, end=20.4), after_turn=False)
+
+    assert speaker == "1" and embedded == []
+
+
+def test_exactly_0_5_s_is_matched_and_just_under_is_not():
+    engine, stream, _ = make()
+    engine.registry.assign(AXES[0], seconds=3.0, max_speakers=5)
+    engine.registry.assign(AXES[1], seconds=3.0, max_speakers=5)
+    stream._last_speaker, stream._last_end = "1", 0.0
+
+    at = stream._speaker(_Piece(tone16(0.5, 440), 0.5, start=20.0, end=20.5), after_turn=False)
+    under = stream._speaker(_Piece(tone16(0.49, 440), 0.49, start=30.0, end=30.49), after_turn=False)
+
+    assert at == "2" and under is None
+
+
+def test_a_1_s_piece_goes_to_assign_not_the_strict_match():
+    engine, stream, _ = make()
+    engine.registry.assign(AXES[0], seconds=3.0, max_speakers=5)
+    matched = []
+    real_match = engine.registry.match
+    engine.registry.match = lambda embedding, threshold=0.55: matched.append(threshold) or real_match(embedding, threshold)
+
+    stream._speaker(_Piece(tone16(1.0, 440), 1.0, start=20.0, end=21.0), after_turn=False)
+
+    assert matched == []
+
+
 def test_peak_normalise_threshold_is_strict():
     tiny = np.array([1e-4, 0.0])
 

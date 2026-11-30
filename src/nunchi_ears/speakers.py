@@ -11,7 +11,9 @@ JOIN = 0.55  # best score that joins a speaker
 # Under this best score a segment is someone new. CAM++ on the live-test voices: same voice 0.85-0.92,
 # different voices 0.0-0.39, so 0.35 kept a 0.36-0.39 voice inside another; retune on a real dinner.
 NEW = 0.45
-MIN_EMBED_S = 1.0  # shorter segments get no embedding
+MIN_EMBED_S = 1.0  # shorter segments never start or teach a speaker; from SHORT_EMBED_S they only match
+SHORT_EMBED_S = 0.5  # shortest line that is matched
+SHORT_JOIN = 0.65  # stricter than JOIN because short embeddings are noisy
 NEW_MIN_S = 2.0
 LEARN_MIN_S = 1.5
 LEARN_MARGIN = 0.1
@@ -77,10 +79,10 @@ class SpeakerRegistry:
     def score(self, label: str, embedding) -> float:
         return self._clusters[label].score(_unit(embedding))
 
-    def match(self, embedding) -> str | None:
+    def match(self, embedding, threshold=JOIN) -> str | None:
         """Join-only lookup for partials: never creates or learns."""
         ranked = self._ranked(_unit(embedding))
-        return ranked[0][1].label if ranked and ranked[0][0] >= JOIN else None
+        return ranked[0][1].label if ranked and ranked[0][0] >= threshold else None
 
     def assign(self, embedding, seconds: float, max_speakers: int) -> str | None:
         """The speaker label for one segment's embedding (None when unknown and too short to start one)."""
