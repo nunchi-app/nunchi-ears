@@ -10,6 +10,7 @@ _BLOCKLIST = ("시청", "구독", "좋아요", "자막", "영상", "thanksforwat
 _NEWS = re.compile("뉴스.*입니다")
 
 MIN_KO_HANGUL = 0.6
+MIN_KO_WORDS = 0.5  # share of words that are Korean, for Korean with English loanwords
 MAX_SYLLABLES_PER_S = 10
 MAX_WORDS_PER_S = 5
 RATE_SLACK_S = 0.5  # VAD spans clip soft onsets and endings; short phrases get this much extra time
@@ -23,10 +24,30 @@ def hangul_ratio(text: str) -> float:
     return sum(bool(_HANGUL.match(c)) for c in letters) / len(letters) if letters else 0.0
 
 
+def _korean_word(word: str) -> bool:
+    """A word is Korean when it has more Hangul letters than other letters."""
+    letters = [c for c in word if c.isalpha()]
+    return 2 * sum(bool(_HANGUL.match(c)) for c in letters) > len(letters)
+
+
+def hangul_word_share(text: str) -> float:
+    """Share of words that are Korean; a run of single Latin letters (W E K) counts as one."""
+    words: list[str] = []
+    single = False
+    for word in re.findall(r"[^\W\d_]+", text):
+        letter = len(word) == 1 and bool(_LATIN_WORD.fullmatch(word))
+        if letter and single:
+            words[-1] += word
+        else:
+            words.append(word)
+        single = letter
+    return sum(_korean_word(word) for word in words) / len(words) if words else 0.0
+
+
 def script_ok(text: str, language: str) -> bool:
-    """`ko` needs 60 % Hangul letters; any other language must contain none."""
+    """`ko` needs 60 % Hangul letters or half its words Korean; others must contain none."""
     if language == "ko":
-        return hangul_ratio(text) >= MIN_KO_HANGUL
+        return hangul_ratio(text) >= MIN_KO_HANGUL or hangul_word_share(text) >= MIN_KO_WORDS
     return not _HANGUL.search(text)
 
 

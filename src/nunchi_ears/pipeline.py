@@ -22,8 +22,8 @@ log = logging.getLogger(__name__)
 
 PEAK = 10 ** (-3 / 20)  # -3 dBFS
 _now = time.monotonic  # wall clock for the cost of a partial
-PARTIAL_FROM_S = 1.5
-PARTIAL_MIN_GAP_S = 1.0
+PARTIAL_FROM_S = 1.0
+PARTIAL_MIN_GAP_S = 0.6
 PARTIAL_MAX_FALLING_S = 0.15
 SPLIT_FROM_S = 2.0
 
@@ -100,6 +100,8 @@ class _Utterance:
     final: FinalJob | None = None
     language: str | None = None  # locked by the first partial
     partial_shown: bool = False
+    speaker: str | None = None
+    speaker_known: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,10 +207,12 @@ class AudioStream:
         state.language = hyp.language
         if state.final is None and not hallucination(hyp.text, hyp.tokens, seconds, hyp.avg_logprob,
                                                       hyp.no_speech_prob):
-            speaker = self._engine.registry.match(self._engine.embedder(audio))
-            role = self._engine.registry.role(speaker, self._hello.owner_languages)
+            if not state.speaker_known:
+                state.speaker = self._engine.registry.match(self._engine.embedder(audio))
+                state.speaker_known = True
+            role = self._engine.registry.role(state.speaker, self._hello.owner_languages)
             state.partial_shown = True
-            self._emit(segment_message(state.seg_id, speaker, role, hyp.language, hyp.text, False))
+            self._emit(segment_message(state.seg_id, state.speaker, role, hyp.language, hyp.text, False))
         self._partial_cost = _now() - started
 
     def _final_messages(self, state: _Utterance, utterance: Utterance, queued: float):
@@ -216,7 +220,7 @@ class AudioStream:
         log.debug("final %s: waited %.2f s", state.seg_id, _now() - queued)
         for i, piece in enumerate(self._pieces(utterance)):
             seg_id = state.seg_id if i == 0 else self._engine.next_id()
-            segment = self._final_piece(seg_id, piece, after_turn=i > 0)
+            segment = self._final_piece(seg_id, piece, after_turn=i > 0, queued=queued)
             if segment:
                 yield [segment]
             elif i == 0 and state.partial_shown:
@@ -236,12 +240,16 @@ class AudioStream:
         t0 = utterance.start_time
         return [_Piece(audio[int(s * SR):int(e * SR)], speech, t0 + s, t0 + e) for s, e, speech in pieces]
 
-    def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool) -> dict | None:
+    def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool, queued: float) -> dict | None:
         registry = self._engine.registry
         speaker = self._speaker(piece, after_turn)
         prior = registry.prior(speaker, self._hello.languages)
-        hyp, probability = transcribe(self._engine.asr, piece.audio, piece.speech_seconds,
-                                      self._hello.languages, prior)
+        started = _now()
+        waited = started - queued
+        transcript = transcribe(self._engine.asr, piece.audio, piece.speech_seconds,
+                                self._hello.languages, prior)
+        asr_seconds = _now() - started
+        hyp = transcript.hypothesis
         reason = "script" if hyp is None else hallucination(
             hyp.text, hyp.tokens, piece.speech_seconds, hyp.avg_logprob, hyp.no_speech_prob)
         log.debug("piece %s: %.2f s of speech, speaker %s", seg_id, piece.speech_seconds, speaker)
@@ -249,9 +257,12 @@ class AudioStream:
             log.info("dropped segment %s (%s): %r", seg_id, reason, hyp and hyp.text)
             return None
         # shortcut: a speculative final that is later cancelled has already voted; harmless, same speaker
-        registry.record_language(speaker, hyp.language, probability, piece.speech_seconds)
+        registry.record_language(speaker, hyp.language, transcript.probability, piece.speech_seconds)
         self._last_speaker, self._last_end = speaker, piece.end
         role = registry.role(speaker, self._hello.owner_languages)
+        log.info("final %s: %.2f s speech, speaker %s, role %s, %s, asr %.2f s%s, waited %.2f s",
+                 seg_id, piece.speech_seconds, speaker, role, hyp.language, asr_seconds,
+                 " (retried)" if transcript.retried else "", waited)
         return segment_message(seg_id, speaker, role, hyp.language, hyp.text, True)
 
     def _speaker(self, piece: _Piece, after_turn: bool) -> str | None:

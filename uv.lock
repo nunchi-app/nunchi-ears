@@ -822,7 +822,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mlx-whisper", specifier = ">=0.4.3" },
+    { name = "mlx-whisper", specifier = "==0.4.3" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "qrcode", specifier = ">=8.2" },
     { name = "sherpa-onnx", specifier = ">=2.0.3" },

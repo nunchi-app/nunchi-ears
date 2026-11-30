@@ -1,68 +1,79 @@
 """Final-decode language policy (§8.5) with a scripted fake Whisper."""
 
+from types import SimpleNamespace
+
 import pytest
 
-from nunchi_ears.asr import Hypothesis, transcribe, transcribe_partial
+from nunchi_ears import asr as asr_module
+from nunchi_ears.asr import Hypothesis, cut_repeat, token_cap, transcribe, transcribe_partial, window_frames
 
-KO = Hypothesis("오늘 저녁 맛있었어요", (1, 2, 3), "ko", -0.2, 0.01, 1.2)
-EN = Hypothesis("Dinner was great", (4, 5, 6), "en", -0.3, 0.01, 1.1)
+KO = Hypothesis("오늘 저녁 맛있었어요", ("오늘", "저녁", "맛있었어요"), "ko", -0.2, 0.01, 1.2)
+EN = Hypothesis("Dinner was great", ("Dinner", "was", "great"), "en", -0.3, 0.01, 1.1)
+
+
+class FakeTokenizer:
+    """Token strings back to text, like the real tokenizer's decode."""
+
+    def decode(self, tokens):
+        return " ".join(map(str, tokens))
 
 
 class FakeASR:
-    """encode() is counted; decode() answers from a script keyed by (language, temperature)."""
+    """encode() records the window used; decode() answers from a script keyed by (language, temperature)."""
 
     def __init__(self, probs, script):
         self.probs, self.script = probs, script
-        self.encodes, self.decodes = 0, []
+        self.encodes, self.decodes = [], []
+        self.tokenizer = FakeTokenizer()
 
-    def encode(self, audio):
-        self.encodes += 1
+    def encode(self, audio, full=False):
+        self.encodes.append(full)
         return "features"
 
     def language_probs(self, features, languages):
         assert features == "features"
         return {lang: self.probs[lang] for lang in languages}
 
-    def decode(self, features, language, temperature):
+    def decode(self, features, language, temperature, max_tokens=None):
         assert features == "features"
-        self.decodes.append((language, temperature))
+        self.decodes.append((language, temperature, max_tokens))
         return self.script.get((language, temperature)) or self.script[language]
 
 
 def test_confident_long_speech_decodes_once_with_one_encoder_pass():
     asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO, "en": EN})
 
-    hyp, prob = transcribe(asr, "audio", 2.0, ("ko", "en"))
+    hyp, prob, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
-    assert hyp == KO and prob == pytest.approx(0.95)
-    assert asr.encodes == 1 and asr.decodes == [("ko", 0.0)]
+    assert hyp == KO and prob == pytest.approx(0.95) and not retried
+    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 24)]
 
 
 def test_uncertain_language_decodes_both_and_keeps_the_clearly_better_decode():
     asr = FakeASR({"ko": 0.6, "en": 0.4}, {"ko": KO._replace(avg_logprob=-0.8), "en": EN})
 
-    hyp, prob = transcribe(asr, "audio", 2.0, ("ko", "en"))
+    hyp, prob, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp.language == "en" and prob == pytest.approx(0.4)
-    assert asr.encodes == 1 and sorted(asr.decodes) == [("en", 0.0), ("ko", 0.0)]
+    assert asr.encodes == [False] and sorted(asr.decodes) == [("en", 0.0, 24), ("ko", 0.0, 24)]
 
 
 def test_speech_under_1_s_always_decodes_both():
     asr = FakeASR({"ko": 0.99, "en": 0.01}, {"ko": KO, "en": EN._replace(avg_logprob=-0.9)})
 
-    hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
+    hyp, _, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
 
     assert hyp == KO and len(asr.decodes) == 2
 
 
-ANIYO = Hypothesis("아니, 괜찮아.", (7, 8), "ko", -0.6, 0.02, 1.0)
-ANNIE = Hypothesis("Annie, Quentana.", (9, 10), "en", -0.45, 0.02, 1.0)
+ANIYO = Hypothesis("아니, 괜찮아.", ("아니,", "괜찮아."), "ko", -0.6, 0.02, 1.0)
+ANNIE = Hypothesis("Annie, Quentana.", ("Annie,", "Quentana."), "en", -0.45, 0.02, 1.0)
 
 
 def test_a_short_korean_phrase_is_not_swapped_for_an_english_transliteration():
     asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": ANIYO, "en": ANNIE})
 
-    hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
+    hyp, _, _ = transcribe(asr, "audio", 0.8, ("ko", "en"))
 
     assert hyp == ANIYO
 
@@ -70,45 +81,49 @@ def test_a_short_korean_phrase_is_not_swapped_for_an_english_transliteration():
 def test_the_speakers_language_history_tips_a_close_call():
     close = FakeASR({"ko": 0.5, "en": 0.5}, {"ko": ANIYO._replace(avg_logprob=-0.5), "en": ANNIE})
 
-    assert transcribe(close, "audio", 0.8, ("ko", "en"))[0].language == "en"
-    assert transcribe(close, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0})[0].language == "ko"
+    assert transcribe(close, "audio", 0.8, ("ko", "en")).hypothesis.language == "en"
+    assert transcribe(close, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0}).hypothesis.language == "ko"
 
 
 def test_clearly_english_speech_still_wins_over_a_korean_history():
     asr = FakeASR({"ko": 0.3, "en": 0.7}, {"ko": KO._replace(avg_logprob=-1.2), "en": EN._replace(avg_logprob=-0.2)})
 
-    hyp, _ = transcribe(asr, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0})
+    hyp, _, _ = transcribe(asr, "audio", 0.8, ("ko", "en"), prior={"ko": 1.0, "en": 0.0})
 
     assert hyp.language == "en"
 
 
 def test_dual_decode_skips_a_candidate_with_the_wrong_script():
-    hangul_as_en = EN._replace(text="오늘 저녁 맛있었어요", avg_logprob=-0.05)
+    hangul_as_en = EN._replace(text=KO.text, tokens=KO.tokens, avg_logprob=-0.05)
     asr = FakeASR({"ko": 0.55, "en": 0.45}, {"ko": KO, "en": hangul_as_en})
 
-    hyp, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
+    hyp, _, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp == KO
 
 
 def test_confident_decode_with_the_wrong_script_falls_back_to_the_second_language():
-    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO._replace(text="Thank you"), "en": EN})
+    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO._replace(text="Thank you", tokens=("Thank", "you")), "en": EN})
 
-    hyp, prob = transcribe(asr, "audio", 2.0, ("ko", "en"))
+    hyp, prob, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert hyp == EN and prob == pytest.approx(0.1)
 
 
 def test_no_candidate_with_the_right_script_gives_nothing():
-    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO._replace(text="Thank you"), "en": EN._replace(text="네")})
+    asr = FakeASR({"ko": 0.9, "en": 0.1},
+                  {"ko": KO._replace(text="Thank you", tokens=("Thank", "you")),
+                   "en": EN._replace(text="네", tokens=("네",))})
 
-    assert transcribe(asr, "audio", 2.0, ("ko", "en")) == (None, 0.0)
+    hyp, prob, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
+
+    assert (hyp, prob) == (None, 0.0) and not retried
 
 
 def test_speaker_prior_weighs_in_at_0_15():
     asr = FakeASR({"ko": 0.85, "en": 0.15}, {"ko": KO, "en": EN})
 
-    _, prob = transcribe(asr, "audio", 2.0, ("ko", "en"), prior={"ko": 0.0, "en": 1.0})
+    _, prob, _ = transcribe(asr, "audio", 2.0, ("ko", "en"), prior={"ko": 0.0, "en": 1.0})
 
     # 0.85 * 0.85 + 0.15 * 0 = 0.7225 < 0.8: uncertain now, so both are decoded
     assert prob == pytest.approx(0.7225)
@@ -118,13 +133,13 @@ def test_speaker_prior_weighs_in_at_0_15():
 def test_poor_decode_retries_at_temperature_0_4():
     looping = KO._replace(compression_ratio=2.6)
     unsure = KO._replace(avg_logprob=-1.2)
-    retry = KO._replace(text="다시 해 봤어요")
+    retry = KO._replace(text="다시 해 봤어요", tokens=("다시", "해", "봤어요"))
     for first in (looping, unsure):
         asr = FakeASR({"ko": 0.95, "en": 0.05}, {("ko", 0.0): first, ("ko", 0.4): retry})
 
-        hyp, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
+        hyp, _, _ = transcribe(asr, "audio", 2.0, ("ko", "en"))
 
-        assert hyp == retry and asr.decodes == [("ko", 0.0), ("ko", 0.4)]
+        assert hyp == retry and asr.decodes == [("ko", 0.0, 24), ("ko", 0.4, 24)]
 
 
 def test_no_retry_when_the_audio_is_silence():
@@ -133,15 +148,15 @@ def test_no_retry_when_the_audio_is_silence():
 
     transcribe(asr, "audio", 2.0, ("ko", "en"))
 
-    assert asr.decodes == [("ko", 0.0)]
+    assert asr.decodes == [("ko", 0.0, 24)]
 
 
 def test_single_language_never_dual_decodes():
     asr = FakeASR({"ko": 1.0}, {"ko": KO})
 
-    hyp, _ = transcribe(asr, "audio", 0.5, ("ko",))
+    hyp, _, _ = transcribe(asr, "audio", 0.5, ("ko",))
 
-    assert hyp == KO and asr.decodes == [("ko", 0.0)]
+    assert hyp == KO and asr.decodes == [("ko", 0.0, 12)]
 
 
 def test_partial_detects_then_reuses_the_locked_language():
@@ -151,11 +166,11 @@ def test_partial_detects_then_reuses_the_locked_language():
     second = transcribe_partial(asr, "audio", ("ko", "en"), locked="ko")
 
     assert (first.language, second.language) == ("en", "ko")
-    assert asr.decodes == [("en", 0.0), ("ko", 0.0)]
+    assert asr.decodes == [("en", 0.0, 8), ("ko", 0.0, 8)]
 
 
 def test_partial_with_the_wrong_script_keeps_the_language_but_no_text():
-    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO._replace(text="Thank you")})
+    asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO._replace(text="Thank you", tokens=("Thank", "you"))})
 
     hyp = transcribe_partial(asr, "audio", ("ko", "en"), locked=None)
 
@@ -166,13 +181,13 @@ def test_partial_is_abandoned_after_the_encoder_when_a_final_waits():
     asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO})
 
     assert transcribe_partial(asr, "audio", ("ko", "en"), locked="ko", abandon=lambda: True) is None
-    assert asr.encodes == 1 and asr.decodes == []
+    assert asr.encodes == [False] and asr.decodes == []
 
 
 def test_prior_mixes_into_every_language():
     asr = FakeASR({"ko": 0.9, "en": 0.1}, {"ko": KO, "en": EN})
 
-    _, prob = transcribe(asr, "audio", 2.0, ("ko", "en"), prior={"ko": 0.5, "en": 0.5})
+    _, prob, _ = transcribe(asr, "audio", 2.0, ("ko", "en"), prior={"ko": 0.5, "en": 0.5})
 
     assert prob == pytest.approx(0.85 * 0.9 + 0.15 * 0.5)
 
@@ -182,7 +197,7 @@ def test_exactly_0_8_and_exactly_1_s_count_as_sure_and_long():
 
     transcribe(asr, "audio", 1.0, ("ko", "en"))
 
-    assert asr.decodes == [("ko", 0.0)]
+    assert asr.decodes == [("ko", 0.0, 16)]
 
 
 @pytest.mark.parametrize(
@@ -199,3 +214,110 @@ def test_retry_thresholds_are_strict(first, retries):
     transcribe(asr, "audio", 2.0, ("ko", "en"))
 
     assert len(asr.decodes) == (2 if retries else 1)
+
+
+@pytest.mark.parametrize(
+    "tokens, cut",
+    [
+        ((1, 2, 3, 1, 2, 3, 1, 2), (1, 2, 3)),
+        ((5, 5, 5), (5,)),
+        ((1, 2, 3, 4), (1, 2, 3, 4)),
+        ((), ()),
+    ],
+)
+def test_cut_repeat_keeps_one_copy_of_a_repeated_sentence(tokens, cut):
+    assert cut_repeat(tokens) == cut
+
+
+def test_token_cap_is_8_tokens_per_second_plus_8():
+    assert token_cap(2.0) == 24
+
+
+def test_transcribe_caps_the_first_decode_on_the_trimmed_window():
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    hyp, prob, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
+
+    assert hyp == KO and prob == pytest.approx(0.95) and not retried
+    assert asr.encodes == [False] and asr.decodes == [("ko", 0.0, 24)]
+
+
+def test_a_capped_decode_with_1_s_of_speech_is_redone_with_the_full_window():
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(24)))  # 24 distinct words: no repeat to cut
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": long})
+
+    _, _, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
+
+    assert retried and asr.encodes == [False, True]
+    assert asr.decodes == [("ko", 0.0, 24), ("ko", 0.0, None)]
+
+
+def test_a_repeat_up_to_the_cap_that_cuts_cleanly_is_not_redone():
+    repeated = KO._replace(tokens=KO.tokens * 8)  # 24 tokens: the sentence 8 times
+
+    hyp, _, retried = transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": repeated}), "audio", 2.0, ("ko", "en"))
+
+    assert hyp.tokens == KO.tokens and not hyp.capped and not retried
+
+
+def test_a_capped_decode_under_1_s_of_speech_is_not_redone():
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(14)))
+    asr = FakeASR({"ko": 1.0}, {"ko": long})
+
+    hyp, _, retried = transcribe(asr, "audio", 0.8, ("ko",))
+
+    assert hyp.capped and not retried and asr.encodes == [False]
+
+
+def test_a_clean_decode_is_not_redone():
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    hyp, _, retried = transcribe(asr, "audio", 2.0, ("ko", "en"))
+
+    assert not hyp.capped and not retried and asr.encodes == [False]
+
+
+def test_partial_caps_its_decode_and_cuts_a_repeated_sentence():
+    repeated = KO._replace(tokens=KO.tokens * 2, text=KO.text * 2)
+    asr = FakeASR({"ko": 1.0}, {"ko": repeated})
+
+    hyp = transcribe_partial(asr, "audio", ("ko",), locked="ko")
+
+    assert asr.decodes == [("ko", 0.0, 8)]
+    assert hyp.tokens == KO.tokens and hyp.text == KO.text
+
+
+def test_features_as_given_skips_the_encoder_only_for_matching_features(monkeypatch):
+    calls = []
+    monkeypatch.setattr(asr_module, "_original_features", lambda self, mel: calls.append(mel) or "re-encoded")
+    fake = SimpleNamespace(model=SimpleNamespace(dims=SimpleNamespace(n_audio_state=4)))
+    given = SimpleNamespace(shape=(75, 4))
+    other = SimpleNamespace(shape=(75, 80))
+
+    assert asr_module._features_as_given(fake, given) is given
+    assert asr_module._features_as_given(fake, other) == "re-encoded"
+    assert calls == [other]
+
+
+def test_the_decoder_patch_is_installed_on_import():
+    import mlx_whisper.decoding as decoding
+
+    assert decoding.DecodingTask._get_audio_features is asr_module._features_as_given
+
+
+@pytest.mark.parametrize("seconds, frames", [(0.5, 800), (7.0, 800), (7.5, 850), (10.0, 1100), (40.0, 3000)])
+def test_window_frames_is_the_audio_plus_1_s_at_least_8_s_at_most_30_s(seconds, frames):
+    assert window_frames(int(seconds * 16000)) == frames
+
+
+def test_window_frames_are_even_for_the_stride_2_encoder():
+    assert window_frames(int(7.505 * 16000)) == 850
+
+
+def test_exactly_1_s_of_speech_is_long_enough_to_redo():
+    long = KO._replace(tokens=tuple(f"말{i}" for i in range(16)))
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": long})
+
+    _, _, retried = transcribe(asr, "audio", 1.0, ("ko",))
+
+    assert retried

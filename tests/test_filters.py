@@ -2,7 +2,13 @@
 
 import pytest
 
-from nunchi_ears.filters import collapse_loops, hallucination, hangul_ratio, script_ok
+from nunchi_ears.filters import (
+    collapse_loops,
+    hallucination,
+    hangul_ratio,
+    hangul_word_share,
+    script_ok,
+)
 
 
 @pytest.mark.parametrize(
@@ -24,7 +30,7 @@ def test_hangul_ratio_counts_letters_only(text, ratio):
     [
         ("오늘 저녁 맛있었어요", "ko", True),
         ("오늘 TV 봤어요", "ko", True),  # 5 of 7 letters
-        ("오늘 Netflix 봤어요", "ko", False),  # 5 of 12
+        ("오늘 Netflix 봤어요", "ko", True),  # 2 of 3 words are Korean
         ("Thank you so much", "ko", False),
         ("Thank you so much", "en", True),
         ("Teşekkür ederim", "tr", True),
@@ -39,6 +45,32 @@ def test_script_checks(text, lang, ok):
 def test_ko_needs_at_least_60_percent_hangul():
     assert script_ok("가나다abc", "ko") is False  # 50 %
     assert script_ok("가나다ab", "ko") is True  # 60 %
+
+
+@pytest.mark.parametrize(
+    "text, ok",
+    [
+        ("내일의 GIKING 갈래요", True),  # 2 of 3 words
+        ("우리 W, E, K, E, N, D, S, H, O, P, P, I, N, G 가자", True),  # one letter run
+        ("I really like 김치 a lot", False),  # 1 of 6 words
+        ("Thank you so much", False),
+        ("W E K E N D", False),
+    ],
+)
+def test_ko_words_allow_english_loanwords(text, ok):
+    assert script_ok(text, "ko") is ok
+
+
+@pytest.mark.parametrize(
+    "text, share",
+    [
+        ("", 0.0),
+        ("우리 W E K 가자", 2 / 3),
+        ("김치 is good", 1 / 3),
+    ],
+)
+def test_hangul_word_share_counts_korean_words(text, share):
+    assert hangul_word_share(text) == pytest.approx(share)
 
 
 GOOD = {"avg_logprob": -0.3, "no_speech_prob": 0.05}

@@ -1,6 +1,8 @@
 """The stream pipeline with fake models: tones stand in for voices."""
 
 import asyncio
+import logging
+import re
 from collections import deque
 
 import numpy as np
@@ -32,21 +34,30 @@ def voice_of(audio):
     return min(VOICES, key=lambda f: abs(f - freq))
 
 
+class FakeTokenizer:
+    """Token strings back to text, like the real tokenizer's decode."""
+
+    def decode(self, tokens):
+        return " ".join(map(str, tokens))
+
+
 class FakeASR:
     def __init__(self):
         self.bad = False
         self.calls = []
+        self.tokenizer = FakeTokenizer()
 
-    def encode(self, audio):
+    def encode(self, audio, full=False):
         return voice_of(audio)
 
     def language_probs(self, voice, languages):
         return {lang: VOICES[voice][1].get(lang, 0.0) for lang in languages}
 
-    def decode(self, voice, language, temperature):
+    def decode(self, voice, language, temperature, max_tokens=None):
         self.calls.append((voice, language))
         if self.bad:
-            return Hypothesis("시청해 주셔서 감사합니다", (1, 2, 3), language, -0.8, 0.1, 1.0)
+            text = "시청해 주셔서 감사합니다"
+            return Hypothesis(text, tuple(text.split()), language, -0.8, 0.1, 1.0)
         text = VOICES[voice][2]
         return Hypothesis(text, tuple(text.split()), language, -0.2, 0.01, 1.1)
 
@@ -134,11 +145,11 @@ def test_one_utterance_gives_partials_then_one_final_with_the_same_id():
     feed(stream, engine, np.concatenate([silence(0.5), tone(3.0, 200), silence(1.0)]))
 
     partials = [m for m in messages if m["type"] == "segment" and not m["final"]]
-    assert len(partials) == 2  # at 1.5 s and 1 s later
+    assert len(partials) == 4  # at 1.0 s and every 0.6 s after
     assert messages[-1] == {"type": "segment", "id": "1", "speaker": "1", "role": "other",
                             "language": "ko", "text": "오늘 저녁 정말 맛있었어요", "final": True}
     assert {m["id"] for m in partials} == {"1"}
-    assert [m["speaker"] for m in partials] == [None, None]  # nobody known before the first final
+    assert [m["speaker"] for m in partials] == [None] * 4  # nobody known before the first final
     assert partials[0]["text"] == "오늘 저녁 정말 맛있었어요"
 
 
@@ -159,13 +170,13 @@ def test_partials_wait_twice_their_cost(monkeypatch):
 
     feed(stream, engine, np.concatenate([silence(0.5), tone(4.0, 200), silence(1.0)]))
 
-    assert engine.worker.partials_submitted == 2  # at 1.5 s and 3.0 s instead of every second
+    assert engine.worker.partials_submitted == 3  # at 1.0 s, 2.5 s and 4.0 s instead of every second
 
 
-def test_no_partials_under_1_5_s_of_speech():
+def test_no_partials_under_1_s_of_speech():
     engine, stream, messages = make()
 
-    feed(stream, engine, np.concatenate([silence(0.5), tone(1.4, 200), silence(1.0)]))
+    feed(stream, engine, np.concatenate([silence(0.5), tone(0.9, 200), silence(1.0)]))
 
     assert [m["final"] for m in messages] == [True]
 
@@ -384,7 +395,7 @@ def test_hallucinated_partials_are_not_shown():
 def test_no_partial_while_a_final_is_queued():
     engine, stream, messages = make()
 
-    for audio in (tone(1.2, 200), silence(0.4), tone(1.5, 200)):  # the pause queues a final, then speech resumes
+    for audio in (tone(0.9, 200), silence(0.4), tone(1.5, 200)):  # speech under 1 s queues a final, then resumes
         feed(stream, engine, audio, run=False)
 
     assert engine.worker.has_finals()
@@ -447,3 +458,28 @@ def test_peak_normalise_threshold_is_strict():
     tiny = np.array([1e-4, 0.0])
 
     assert np.array_equal(peak_normalise(tiny), tiny)
+
+
+def test_partial_speaker_matching_runs_once_per_utterance(monkeypatch):
+    engine, stream, messages = make()
+    matches = []
+    original = engine.registry.match
+    monkeypatch.setattr(engine.registry, "match",
+                        lambda embedding: matches.append(embedding) or original(embedding))
+
+    feed(stream, engine, np.concatenate([tone(3.0, 200), silence(1.0)]))
+
+    partials = [m for m in messages if m["type"] == "segment" and not m["final"]]
+    assert len(partials) >= 2
+    assert len(matches) == 1
+
+
+def test_a_kept_final_logs_one_timing_line(caplog):
+    engine, stream, messages = make()
+    caplog.set_level(logging.INFO, logger="nunchi_ears.pipeline")
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0)]))
+
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("final ")]
+    assert re.fullmatch(r"final 1: 2\.\d\d s speech, speaker 1, role other, ko, "
+                        r"asr \d+\.\d\d s, waited \d+\.\d\d s", line)
