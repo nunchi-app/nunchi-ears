@@ -5,6 +5,7 @@ import itertools
 import logging
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,8 +15,9 @@ from .asr import transcribe, transcribe_partial
 from .diarize import split_turns
 from .filters import hallucination
 from .protocol import Hello
-from .speakers import MIN_EMBED_S, SHORT_EMBED_S, SHORT_JOIN, SpeakerRegistry, inherited_speaker
+from .speakers import MAX_EXEMPLARS, MIN_EMBED_S, SHORT_EMBED_S, SHORT_JOIN, SpeakerRegistry, inherited_speaker
 from .vad import SR, WINDOW, Ended, Resumed, Segmenter, Speculated, Started, Utterance
+from .voices import VoiceStore
 from .worker import GpuWorker
 
 log = logging.getLogger(__name__)
@@ -33,20 +35,26 @@ def peak_normalise(audio: np.ndarray) -> np.ndarray:
     return audio * (PEAK / peak) if peak > 1e-4 else audio
 
 
-def segment_message(seg_id, speaker, role, language, text, final) -> dict:
-    return {"type": "segment", "id": seg_id, "speaker": speaker, "role": role,
-            "language": language, "text": text, "final": final}
+def segment_message(seg_id, speaker, role, language, text, final, name=None) -> dict:
+    message = {"type": "segment", "id": seg_id, "speaker": speaker, "role": role,
+               "language": language, "text": text, "final": final}
+    if name is not None:
+        message["name"] = name
+    return message
 
 
 class Engine:
     """Process-wide: models, the GPU worker, speaker clusters and segment ids."""
 
-    def __init__(self, asr, make_gate, embedder, diarizer=None, worker=None):
+    def __init__(self, asr, make_gate, embedder, diarizer=None, worker=None,
+                 voices: VoiceStore | None = None):
         self.asr = asr
         self.make_gate = make_gate
         self.embedder = embedder
         self.diarizer = diarizer
-        self.registry = SpeakerRegistry()
+        self.voices = voices
+        self.registry = SpeakerRegistry(voices.voices if voices is not None else ())
+        self.aliases: dict[str, str] = {}  # old label -> current label, for this process
         self.worker = worker or GpuWorker()
         self._ids = itertools.count(1)
 
@@ -55,6 +63,124 @@ class Engine:
 
     def open(self, hello: Hello, emit) -> "AudioStream":
         return AudioStream(self, hello, emit)
+
+    def voice_listing(self) -> list[dict] | None:
+        return None if self.voices is None else self.voices.listing()
+
+    def resolve_alias(self, label: str | None) -> str | None:
+        """Follow a merge chain so no emission carries a label that has moved."""
+        seen = set()
+        while label in self.aliases and label not in seen:
+            seen.add(label)
+            label = self.aliases[label]
+        return label
+
+    def speaker_name(self, label: str | None) -> str | None:
+        if self.voices is None or not _is_voice_id(label):
+            return None
+        return self.voices.name_of(label)
+
+    def control(self, kind: str, speaker: str, name: str | None, emit):
+        """Queue a remember/rename/forget on the GPU worker, ordered with finals."""
+        self.worker.submit_final(lambda: self._control(kind, speaker, name, emit))
+
+    def _control(self, kind: str, speaker: str, name: str | None, emit):
+        label = self.resolve_alias(speaker)
+        handler = {"remember": self._remember, "rename": self._rename, "forget": self._forget}.get(kind)
+        if handler is None:
+            return
+        if self.voices is None:
+            emit({"type": "voices", "error": "off"})
+            return
+        if handler(label, name, emit):
+            emit({"type": "voices", "voices": self.voices.listing()})
+
+    def _remember(self, label: str, name: str | None, emit) -> bool:
+        if _is_voice_id(label):
+            return self._rename(label, name, emit)
+        if not self.registry.can_remember(label):
+            emit({"type": "voices", "error": "too_short"})
+            return False
+        duplicate = self.registry.duplicate_of(label)
+        if duplicate is not None:
+            return self._fold(label, duplicate, emit)
+        return self._add_voice(label, name, emit)
+
+    def _fold(self, label: str, duplicate: str, emit) -> bool:
+        """A second cluster of a remembered person joins the existing voice, name and all."""
+        # Save first: the registry merges only once the Mac has the merged voice.
+        exemplars = (self.registry.exemplars_of(duplicate) + self.registry.exemplars_of(label))[-MAX_EXEMPLARS:]
+        votes = Counter(self.registry.votes_of(duplicate)) + Counter(self.registry.votes_of(label))
+        if not self._save(lambda: self.voices.replace_exemplars(duplicate, exemplars, dict(votes)), emit):
+            return False
+        self.registry.fold(label, duplicate)
+        self.aliases[label] = duplicate
+        emit({"type": "speakers", "merge": {label: duplicate}})
+        return True
+
+    def _add_voice(self, label: str, name: str | None, emit) -> bool:
+        try:
+            voice = self.voices.add(name, self.registry.exemplars_of(label), self.registry.votes_of(label))
+        except ValueError as problem:  # "full", or exemplars the store refuses ("empty", "dimension")
+            full = str(problem) == "full"
+            if not full:
+                log.warning("voice not remembered: %s", problem)
+            emit({"type": "voices", "error": "full" if full else "save"})
+            return False
+        except OSError:
+            log.exception("saving voice memory failed")
+            emit({"type": "voices", "error": "save"})
+            return False
+        self.registry.promote(label, voice.id)
+        self.aliases[label] = voice.id
+        emit({"type": "speakers", "merge": {label: voice.id}})
+        return True
+
+    def _rename(self, label: str, name: str | None, emit) -> bool:
+        if not _is_voice_id(label):
+            log.info("rename for unknown label %r ignored", label)
+            return False
+        try:
+            self.voices.rename(label, name)
+        except KeyError:
+            log.info("rename for unknown voice %r ignored", label)
+            return False
+        except OSError:
+            log.exception("saving voice memory failed")
+            emit({"type": "voices", "error": "save"})
+            return False
+        return True
+
+    def _forget(self, label: str, name: str | None, emit) -> bool:
+        if not _is_voice_id(label):
+            log.info("forget for unknown voice %r ignored", label)
+            return False
+        try:
+            removed = self.voices.remove(label)
+        except OSError:
+            log.exception("saving voice memory failed")
+            emit({"type": "voices", "error": "save"})
+            return False
+        new_label = self.registry.demote(label) if removed else None
+        if new_label is None:
+            log.info("forget for unknown voice %r ignored", label)
+            return False
+        self.aliases[label] = new_label
+        emit({"type": "speakers", "merge": {label: new_label}})
+        return True
+
+    def _save(self, action, emit) -> bool:
+        try:
+            action()
+        except OSError:
+            log.exception("saving voice memory failed")
+            emit({"type": "voices", "error": "save"})
+            return False
+        return True
+
+
+def _is_voice_id(label: str | None) -> bool:
+    return isinstance(label, str) and label.startswith("v") and label[1:].isdigit()
 
 
 class FinalJob:
@@ -195,6 +321,10 @@ class AudioStream:
 
     # --- GPU worker thread -------------------------------------------------
 
+    def _named(self, seg_id, speaker, role, language, text, final) -> dict:
+        return segment_message(seg_id, speaker, role, language, text, final,
+                               self._engine.speaker_name(speaker))
+
     def _partial(self, state: _Utterance, audio: np.ndarray, seconds: float):
         if state.final is not None:
             return  # stale: the final is already on its way
@@ -210,9 +340,10 @@ class AudioStream:
             if not state.speaker_known:
                 state.speaker = self._engine.registry.match(self._engine.embedder(audio))
                 state.speaker_known = True
-            role = self._engine.registry.role(state.speaker, self._hello.owner_languages)
+            speaker = self._engine.resolve_alias(state.speaker)
+            role = self._engine.registry.role(speaker, self._hello.owner_languages)
             state.partial_shown = True
-            self._emit(segment_message(state.seg_id, state.speaker, role, hyp.language, hyp.text, False))
+            self._emit(self._named(state.seg_id, speaker, role, hyp.language, hyp.text, False))
         self._partial_cost = _now() - started
 
     def _final_messages(self, state: _Utterance, utterance: Utterance, queued: float):
@@ -242,7 +373,7 @@ class AudioStream:
 
     def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool, queued: float) -> dict | None:
         registry = self._engine.registry
-        speaker = self._speaker(piece, after_turn)
+        speaker = self._engine.resolve_alias(self._speaker(piece, after_turn))
         prior = registry.prior(speaker, self._hello.languages)
         started = _now()
         waited = started - queued
@@ -263,7 +394,7 @@ class AudioStream:
         log.info("final %s: %.2f s speech, speaker %s, role %s, %s, asr %.2f s%s, waited %.2f s",
                  seg_id, piece.speech_seconds, speaker, role, hyp.language, asr_seconds,
                  " (retried)" if transcript.retried else "", waited)
-        return segment_message(seg_id, speaker, role, hyp.language, hyp.text, True)
+        return self._named(seg_id, speaker, role, hyp.language, hyp.text, True)
 
     def _speaker(self, piece: _Piece, after_turn: bool) -> str | None:
         """Short lines match a known voice strictly, else keep the previous speaker unless the turn split changed it."""

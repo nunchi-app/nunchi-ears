@@ -76,6 +76,12 @@ class VoiceStore:
     def listing(self) -> list[dict]:
         return [{"id": voice.id, "name": voice.name} for voice in self._voices]
 
+    def name_of(self, id: str) -> str | None:
+        for voice in self._voices:
+            if voice.id == id:
+                return voice.name
+        return None
+
     def add(self, name: str, exemplars, votes) -> Voice:
         if self.count >= MAX_VOICES:
             raise ValueError("full")

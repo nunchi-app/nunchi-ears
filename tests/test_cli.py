@@ -2,11 +2,14 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from websockets.asyncio.client import connect
 
-from nunchi_ears.cli import banner, pairing_link, parse_args, serve
+import nunchi_ears.cli as cli
+from nunchi_ears.cli import banner, open_voices, pairing_link, parse_args, serve
 from nunchi_ears.server import PORT
 
 
@@ -72,6 +75,9 @@ class FakeStream:
 
 
 class FakeEngine:
+    def voice_listing(self):
+        return None
+
     def open(self, hello, emit):
         return FakeStream()
 
@@ -119,3 +125,101 @@ def test_serve_with_a_tunnel_prints_the_wss_url_and_stops_the_tunnel(capsys):
 
     assert "URL:    wss://quiet-lamp.trycloudflare.com" in capsys.readouterr().out
     assert proc.terminated
+
+
+def test_forget_voices_flag_defaults_to_off():
+    assert parse_args([]).forget_voices is False
+    assert parse_args(["--forget-voices"]).forget_voices is True
+
+
+def test_forget_voices_deletes_and_exits_without_loading_models(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "forget_all", lambda: True)
+    monkeypatch.setattr(cli, "build_engine", lambda: pytest.fail("models were loaded"))
+
+    cli.main(["--forget-voices"])
+
+    assert capsys.readouterr().out.strip() == "Forgot all remembered voices."
+
+
+def test_forget_voices_refuses_while_a_server_holds_the_lock(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "forget_all", lambda: False)
+    monkeypatch.setattr(cli, "build_engine", lambda: pytest.fail("models were loaded"))
+
+    cli.main(["--forget-voices"])
+
+    assert capsys.readouterr().out.strip() == "A running nunchi-ears holds the voices; stop it first."
+
+
+def test_banner_says_how_many_voices_are_remembered():
+    text = banner("wss://quiet-lamp.trycloudflare.com", "tok", voice_count=3)
+
+    assert "Voice memory: 3 remembered (forget them all: nunchi-ears --forget-voices)." in text
+    assert "Voice memory:" not in banner("wss://quiet-lamp.trycloudflare.com", "tok")
+
+
+def test_memory_off_message_names_the_lock(monkeypatch, capsys):
+    monkeypatch.setattr(cli.VoiceStore, "open", lambda: None)
+
+    assert open_voices() is None
+    assert capsys.readouterr().out.strip() == (
+        "Voice memory off: another nunchi-ears holds ~/.config/nunchi-ears/voices.lock")
+
+
+class RecordingStdout:
+    """A stdout that records its text and every flush."""
+
+    def __init__(self):
+        self.text = ""
+        self.flushes = 0
+
+    def write(self, text):
+        self.text += text
+
+    def flush(self):
+        self.flushes += 1
+
+
+def test_banner_qr_is_inverted_with_a_quiet_zone():
+    text = banner("wss://quiet-lamp.trycloudflare.com", "tok")
+
+    art = [line for line in text.splitlines() if any(ch in line for ch in "█▀▄")]
+    assert art and all(line.startswith("█") for line in art[:-1])
+
+
+def test_open_voices_flushes_the_memory_off_message(monkeypatch):
+    monkeypatch.setattr(cli.VoiceStore, "open", lambda: None)
+    out = RecordingStdout()
+    monkeypatch.setattr("sys.stdout", out)
+
+    assert open_voices() is None
+
+    assert "Voice memory off" in out.text
+    assert out.flushes == 1
+
+
+def test_build_engine_announces_and_flushes_the_model_load(monkeypatch):
+    out = RecordingStdout()
+    monkeypatch.setattr("sys.stdout", out)
+    monkeypatch.setattr(cli, "open_voices", lambda: None)
+    monkeypatch.setattr("nunchi_ears.models.ensure_model", lambda name: name)
+    monkeypatch.setattr("nunchi_ears.asr.WhisperASR",
+                        lambda: SimpleNamespace(encode=lambda audio: 0, decode=lambda *args: None))
+    monkeypatch.setattr("nunchi_ears.diarize.Diarizer", lambda *args: None)
+    monkeypatch.setattr("nunchi_ears.speakers.CamppEmbedder", lambda model: None)
+    monkeypatch.setattr("nunchi_ears.vad.SileroGate", lambda model: None)
+    monkeypatch.setattr("nunchi_ears.pipeline.Engine", lambda *args, **kwargs: "engine")
+
+    assert cli.build_engine() == "engine"
+
+    assert "Loading models" in out.text
+    assert out.flushes == 1
+
+
+def test_serve_flushes_the_banner(monkeypatch):
+    out = RecordingStdout()
+    monkeypatch.setattr("sys.stdout", out)
+
+    asyncio.run(_run(lambda port: None, "https://tablet.example"))
+
+    assert "URL:    ws://127.0.0.1:" in out.text
+    assert out.flushes == 1

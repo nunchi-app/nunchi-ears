@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import secrets
 from pathlib import Path
 
@@ -13,12 +14,16 @@ from websockets.exceptions import ConnectionClosed
 from .auth import AuthThrottle
 from .protocol import MAX_FRAME_BYTES, Hello, ProtocolError, bad_request, parse_hello, parse_json
 from .recording import Recorder
+from .voices import clean_name
 
 log = logging.getLogger(__name__)
 
 HOST, PORT = "127.0.0.1", 8765
 DEFAULT_ORIGINS = ("https://nunchi-app.github.io", "http://localhost:5173", "http://localhost:4173")
 CLOSE_POLICY = 1008
+CONTROL_TYPES = frozenset({"remember", "rename", "forget"})
+NAMED_CONTROLS = frozenset({"remember", "rename"})
+SPEAKER_LABEL = re.compile(r"^v?\d{1,6}$")
 
 
 class Connection:
@@ -87,6 +92,9 @@ class EarsServer:
         ready = {"type": "ready", "session": self.session}
         if recorder is not None:
             ready["recording"] = True
+        voices = self.pipeline.voice_listing()
+        if voices is not None:
+            ready["voices"] = voices
         conn.emit(ready)
         try:
             conn.stream = self.pipeline.open(hello, conn.emit)
@@ -159,8 +167,7 @@ class EarsServer:
                 log.exception("internal error")
                 return await conn.end(ProtocolError("internal", "server error").to_message(), 1011, "internal")
 
-    @staticmethod
-    async def _dispatch(conn: Connection, msg) -> bool:
+    async def _dispatch(self, conn: Connection, msg) -> bool:
         """Handle one message; True when it was a ping."""
         if isinstance(msg, bytes):
             if len(msg) % 2:
@@ -177,7 +184,25 @@ class EarsServer:
         if kind == "bye":
             await conn.stream.finish()
             raise _Bye
+        if kind in CONTROL_TYPES:
+            self._control(conn, kind, data)
+            return False
         raise bad_request(f"unexpected message type {kind!r}")
+
+    def _control(self, conn: Connection, kind: str, data: dict):
+        """Validate a voice-memory message; a stale tap is logged and ignored, never a bad_request."""
+        if conn is not self._current:
+            log.info("ignoring %s from a replaced connection", kind)
+            return
+        speaker = data.get("speaker")
+        if not isinstance(speaker, str) or not SPEAKER_LABEL.fullmatch(speaker):
+            log.info("ignoring %s with a bad speaker %r", kind, speaker)
+            return
+        name = clean_name(data.get("name")) if kind in NAMED_CONTROLS else None
+        if kind in NAMED_CONTROLS and name is None:
+            log.info("ignoring %s with a bad name", kind)
+            return
+        self.pipeline.control(kind, speaker, name, conn.emit)
 
 
 class _Bye(Exception):

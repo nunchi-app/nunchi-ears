@@ -33,6 +33,7 @@ Scan the QR code with the phone: the PWA opens Settings prefilled; nothing chang
 | `--allow-origin ORIGIN` | Also accept this browser Origin (repeatable). Defaults: `https://nunchi-app.github.io`, `http://localhost:5173`, `http://localhost:4173`. |
 | `--rotate-token` | Replace the token in `~/.config/nunchi-ears/token` (mode 0600). Old pairings stop working. |
 | `--record [DIR]` | Also record the session to DIR (default `~/nunchi-recordings`). Off by default. |
+| `--forget-voices` | Delete every remembered voice and exit. |
 
 Stop with Ctrl+C (the tunnel stops with it).
 
@@ -52,6 +53,22 @@ in seconds from the start. Files are created mode 0600 inside a directory mode 0
 While recording is on, the PWA shows a recording mark on both halves of the conversation. Nothing is
 uploaded: the audio and the log stay on this Mac. Delete the files (or the whole directory) to remove the
 recording. Recording a table means recording other people: ask everyone at the table before you start.
+
+## Voice memory (opt-in, per person)
+
+Nothing is remembered unless the owner ticks it for a named person after asking them. Only voice
+fingerprints (numbers) are kept, never audio: the speaker embeddings and language votes go to
+`~/.config/nunchi-ears/voices.json` (mode 0600) on this Mac and are never uploaded. A remembered voice
+is recognised in later sessions under its name.
+
+Forget one voice from the app, or every remembered voice with:
+
+```sh
+nunchi-ears --forget-voices
+```
+
+While a server is running, `--forget-voices` refuses until you stop it. The banner says how many voices
+are remembered.
 
 ## Models
 

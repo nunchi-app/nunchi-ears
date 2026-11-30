@@ -15,8 +15,11 @@ import qrcode
 from .auth import load_or_create_token
 from .server import DEFAULT_ORIGINS, PORT, EarsServer
 from .tunnel import start_tunnel
+from .voices import VoiceStore, forget_all
 
 PWA_URL = "https://nunchi-app.github.io/nunchi/"
+VOICES_LOCK = "~/.config/nunchi-ears/voices.lock"
+MEMORY_OFF = f"Voice memory off: another nunchi-ears holds {VOICES_LOCK}"
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -28,6 +31,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--record", nargs="?", const=os.path.expanduser("~/nunchi-recordings"),
                         default=None, metavar="DIR",
                         help="record audio and events to DIR (default ~/nunchi-recordings)")
+    parser.add_argument("--forget-voices", action="store_true",
+                        help="delete every remembered voice and exit")
     return parser.parse_args(argv)
 
 
@@ -35,7 +40,8 @@ def pairing_link(url: str, token: str) -> str:
     return f"{PWA_URL}#{urlencode({'ears': url, 'token': token})}"
 
 
-def banner(url: str, token: str, record_dir: Path | None = None) -> str:
+def banner(url: str, token: str, record_dir: Path | None = None,
+           voice_count: int | None = None) -> str:
     link = pairing_link(url, token)
     qr = qrcode.QRCode(border=1)
     qr.add_data(link)
@@ -46,7 +52,18 @@ def banner(url: str, token: str, record_dir: Path | None = None) -> str:
         "      Install cloudflared, or see the tunnel warnings above.\n")
     recording = (f"Recording to {record_dir} (audio stays on this Mac; delete the files to remove it).\n"
                  if record_dir is not None else "")
-    return f"\nURL:    {url}\nToken:  {token}\n{recording}Pairing link:\n  {link}\n{note}\n{out.getvalue()}"
+    memory = (f"Voice memory: {voice_count} remembered (forget them all: nunchi-ears --forget-voices).\n"
+              if voice_count is not None else "")
+    return (f"\nURL:    {url}\nToken:  {token}\n{recording}{memory}Pairing link:\n  {link}\n"
+            f"{note}\n{out.getvalue()}")
+
+
+def open_voices() -> VoiceStore | None:
+    """Open the voice store; say why memory is off when another process holds it."""
+    voices = VoiceStore.open()
+    if voices is None:
+        print(MEMORY_OFF, flush=True)
+    return voices
 
 
 def build_engine():
@@ -58,11 +75,18 @@ def build_engine():
     from .speakers import CamppEmbedder
     from .vad import SR, SileroGate
 
+    voices = open_voices()
     print("Loading models (the first run downloads about 1.7 GB) ...", flush=True)
     vad, speaker, segmentation = (ensure_model(name) for name in ("vad", "speaker", "segmentation"))
     asr = WhisperASR()
     asr.decode(asr.encode(np.zeros(SR, np.float32)), "en", 0.0)  # compile the Metal kernels now
-    return Engine(asr, lambda: SileroGate(vad), CamppEmbedder(speaker), Diarizer(segmentation, speaker))
+    return Engine(asr, lambda: SileroGate(vad), CamppEmbedder(speaker), Diarizer(segmentation, speaker),
+                  voices=voices)
+
+
+def _voice_count(engine) -> int | None:
+    voices = getattr(engine, "voices", None)
+    return voices.count if voices is not None else None
 
 
 async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
@@ -74,16 +98,26 @@ async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
         proc, url = await asyncio.to_thread(tunnel, port) or (None, None)
         try:
             ws_url = "wss://" + url.removeprefix("https://") if url else f"ws://127.0.0.1:{port}"
-            print(banner(ws_url, token, record_dir), flush=True)
+            print(banner(ws_url, token, record_dir, _voice_count(engine)), flush=True)
             await (stop or asyncio.get_running_loop().create_future())
         finally:
             if proc:
                 proc.terminate()
 
 
+def _forget_voices():
+    if forget_all():
+        print("Forgot all remembered voices.")
+    else:
+        print("A running nunchi-ears holds the voices; stop it first.")
+
+
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.forget_voices:
+        _forget_voices()
+        return
     token = load_or_create_token(rotate=args.rotate_token)
     engine = build_engine()
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # stop the tunnel on kill, as on Ctrl+C
@@ -91,3 +125,7 @@ def main(argv=None):
         asyncio.run(serve(args, engine, token))
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        voices = getattr(engine, "voices", None)
+        if voices is not None:
+            voices.close()

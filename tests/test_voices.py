@@ -400,3 +400,13 @@ def test_numeric_id_parses_only_v_prefixed_digits():
     assert _numeric_id("x1") == 0
     assert _numeric_id("vabc") == 0
     assert _numeric_id("nope") == 0
+
+
+def test_name_of_finds_a_remembered_voice_and_ignores_unknown_ids(tmp_path):
+    path, lock = paths(tmp_path)
+    store = VoiceStore.open(path, lock)
+    store.add("Yebin", [EX], {})
+
+    assert store.name_of("v1") == "Yebin"
+    assert store.name_of("v2") is None
+    store.close()

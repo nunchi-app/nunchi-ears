@@ -3,6 +3,7 @@
 import asyncio
 import json
 import wave
+from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.client import connect
@@ -38,8 +39,16 @@ class FakeStream:
 
 
 class FakePipeline:
-    def __init__(self):
+    def __init__(self, voices=None):
         self.streams = []
+        self.voices = voices
+        self.controls = []
+
+    def voice_listing(self):
+        return self.voices
+
+    def control(self, kind, speaker, name, emit):
+        self.controls.append((kind, speaker, name))
 
     def open(self, hello, emit):
         stream = FakeStream(hello, emit)
@@ -47,16 +56,16 @@ class FakePipeline:
         return stream
 
 
-def run(coro_fn, **server_kwargs):
+def run(coro_fn, pipeline=None, **server_kwargs):
     """Start a server on an ephemeral port, run coro_fn(url, pipeline), stop."""
 
     async def main():
-        pipeline = FakePipeline()
+        active = pipeline if pipeline is not None else FakePipeline()
         kwargs = {"token": TOKEN, "origins": [ORIGIN], **server_kwargs}
-        server = EarsServer(pipeline, **kwargs)
+        server = EarsServer(active, **kwargs)
         async with server.serve(port=0) as ws_server:
             port = ws_server.sockets[0].getsockname()[1]
-            return await asyncio.wait_for(coro_fn(f"ws://127.0.0.1:{port}", pipeline, server), 10)
+            return await asyncio.wait_for(coro_fn(f"ws://127.0.0.1:{port}", active, server), 10)
 
     return asyncio.run(main())
 
@@ -416,3 +425,96 @@ def test_a_failed_hello_creates_no_recording_files(tmp_path):
     run(scenario, record_dir=tmp_path)
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_ready_has_no_voices_key_when_the_engine_has_no_memory():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            return await say_hello(ws)
+
+    assert "voices" not in run(scenario)
+
+
+def test_ready_lists_remembered_voices_when_memory_is_on():
+    remembered = [{"id": "v1", "name": "Yebin"}]
+
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            return await say_hello(ws)
+
+    ready = run(scenario, pipeline=FakePipeline(voices=remembered))
+
+    assert ready["voices"] == remembered
+
+
+def test_remember_rename_and_forget_reach_the_engine_with_clean_names():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            await ws.send(json.dumps({"type": "remember", "speaker": "2", "name": "  Ye\tbin "}))
+            await ws.send(json.dumps({"type": "rename", "speaker": "v1", "name": "Yebin K"}))
+            await ws.send(json.dumps({"type": "forget", "speaker": "v1"}))
+            await ws.send(json.dumps({"type": "ping", "t": 1}))
+            assert (await recv_json(ws))["type"] == "pong"
+            return pipeline.controls
+
+    assert run(scenario) == [("remember", "2", "Ye bin"), ("rename", "v1", "Yebin K"),
+                             ("forget", "v1", None)]
+
+
+@pytest.mark.parametrize("message", [
+    {"type": "remember", "speaker": 2, "name": "Yebin"},
+    {"type": "remember", "speaker": "x1", "name": "Yebin"},
+    {"type": "remember", "speaker": "1234567", "name": "Yebin"},
+    {"type": "remember", "speaker": "2", "name": ""},
+    {"type": "remember", "speaker": "2", "name": "a" * 25},
+    {"type": "rename", "speaker": "2"},
+    {"type": "forget", "speaker": "nope"},
+])
+def test_bad_control_messages_are_ignored_and_the_stream_stays_open(message):
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            await ws.send(json.dumps(message))
+            await ws.send(json.dumps({"type": "ping", "t": 5}))
+            return pipeline.controls, await recv_json(ws)
+
+    controls, pong = run(scenario)
+
+    assert controls == []
+    assert pong == {"type": "pong", "t": 5}
+
+
+def test_a_control_message_from_a_replaced_connection_is_ignored():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            stale = SimpleNamespace(emit=lambda msg: None)
+            await server._dispatch(stale, json.dumps({"type": "remember", "speaker": "2", "name": "Yebin"}))
+            await ws.send(json.dumps({"type": "ping", "t": 9}))
+            return pipeline.controls, await recv_json(ws)
+
+    controls, pong = run(scenario)
+
+    assert controls == []
+    assert pong == {"type": "pong", "t": 9}
+
+
+def test_an_unknown_message_type_is_still_a_bad_request():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            await ws.send(json.dumps({"type": "nope"}))
+            await expect_error_then_close(ws, "bad_request")
+
+    run(scenario)
+
+
+def test_a_control_message_does_not_count_as_a_ping():
+    async def scenario(url, pipeline, server):
+        async with connect(url, origin=ORIGIN) as ws:
+            await say_hello(ws)
+            return await server._dispatch(server._current,
+                                          json.dumps({"type": "remember", "speaker": "2", "name": "Yebin"}))
+
+    assert run(scenario) is False

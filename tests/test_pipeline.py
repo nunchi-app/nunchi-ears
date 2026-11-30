@@ -11,8 +11,10 @@ import pytest
 from nunchi_ears import pipeline as pipeline_module
 from nunchi_ears.asr import Hypothesis
 from nunchi_ears.diarize import Turn
-from nunchi_ears.pipeline import Engine, FinalJob, _Piece, peak_normalise
+from nunchi_ears.pipeline import Engine, FinalJob, _Piece, _is_voice_id, peak_normalise
+from nunchi_ears.speakers import _Cluster, _unit
 from nunchi_ears.vad import Utterance
+from nunchi_ears.voices import Voice, VoiceStore
 from nunchi_ears.protocol import Hello
 
 RATE = 48000
@@ -117,9 +119,10 @@ def silence(seconds):
     return np.zeros(int(seconds * RATE))
 
 
-def make(diarizer=None, languages=("ko", "en"), max_speakers=5):
+def make(diarizer=None, languages=("ko", "en"), max_speakers=5, voices=None):
     worker = StepWorker()
-    engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0], diarizer, worker)
+    engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0], diarizer, worker,
+                    voices=voices)
     messages = []
     stream = engine.open(Hello(RATE, languages, max_speakers), messages.append)
     return engine, stream, messages
@@ -539,3 +542,326 @@ def test_a_kept_final_logs_one_timing_line(caplog):
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("final ")]
     assert re.fullmatch(r"final 1: 2\.\d\d s speech, speaker 1, role other, ko, "
                         r"asr \d+\.\d\d s, waited \d+\.\d\d s", line)
+
+
+def open_store(tmp_path):
+    return VoiceStore.open(tmp_path / "voices.json", tmp_path / "voices.lock")
+
+
+class FakeStore:
+    """The parts of VoiceStore the engine uses, with an injectable failure."""
+
+    def __init__(self, error=None):
+        self._voices = []
+        self.error = error
+
+    @property
+    def voices(self):
+        return tuple(self._voices)
+
+    def listing(self):
+        return [{"id": voice.id, "name": voice.name} for voice in self._voices]
+
+    def name_of(self, id):
+        return next((voice.name for voice in self._voices if voice.id == id), None)
+
+    def add(self, name, exemplars, votes):
+        if self.error is not None:
+            raise self.error
+        voice = Voice(f"v{len(self._voices) + 1}", name, tuple(exemplars), dict(votes), "t", "t")
+        self._voices.append(voice)
+        return voice
+
+    def rename(self, id, name):
+        if self.error is not None:
+            raise self.error
+        raise KeyError(id)
+
+    def remove(self, id):
+        if self.error is not None:
+            raise self.error
+        return False
+
+
+def remembered(engine, embedding=AXES[0], seconds=12.0):
+    """A session cluster with enough speech for `remember`."""
+    return engine.registry.assign(embedding, seconds=seconds, max_speakers=5)
+
+
+def test_voice_listing_is_none_without_memory_and_a_list_with_it(tmp_path):
+    engine, _, _ = make()
+    assert engine.voice_listing() is None
+
+    store = open_store(tmp_path)
+    store.add("Yebin", [AXES[0]], {})
+    engine, _, _ = make(voices=store)
+
+    assert engine.voice_listing() == [{"id": "v1", "name": "Yebin"}]
+    store.close()
+
+
+def test_remember_promotes_and_emits_the_merge_and_the_voices_list(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+    label = remembered(engine)
+
+    engine.control("remember", label, "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "speakers", "merge": {label: "v1"}},
+                        {"type": "voices", "voices": [{"id": "v1", "name": "Yebin"}]}]
+    assert engine.registry.can_remember("v1") is False
+    store.close()
+
+
+def test_remember_before_enough_speech_says_too_short(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+    label = remembered(engine, seconds=2.0)
+
+    engine.control("remember", label, "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "too_short"}]
+    assert store.count == 0
+    store.close()
+
+
+def test_remember_of_a_duplicate_folds_into_the_existing_voice_and_keeps_its_name(tmp_path):
+    store = open_store(tmp_path)
+    store.add("Yebin", [AXES[0]], {"en": 2})
+    engine, _, messages = make(voices=store)
+    near = 0.6 * AXES[0] + 0.8 * AXES[1]
+    engine.registry._clusters["1"] = _Cluster("1", _unit(near), votes={"ko": 1}, speech_seconds=12.0)
+
+    engine.control("remember", "1", "Someone else", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "speakers", "merge": {"1": "v1"}},
+                        {"type": "voices", "voices": [{"id": "v1", "name": "Yebin"}]}]
+    assert (store.count, store.name_of("v1")) == (1, "Yebin")
+    assert engine.registry.exemplars_of("1") == ()
+    store.close()
+
+
+def test_remember_with_memory_off_says_off():
+    engine, _, messages = make()
+    label = remembered(engine)
+
+    engine.control("remember", label, "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "off"}]
+
+
+def test_remember_when_the_store_is_full_says_full():
+    engine, _, messages = make(voices=FakeStore(ValueError("full")))
+    label = remembered(engine)
+
+    engine.control("remember", label, "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "full"}]
+    assert engine.registry.can_remember(label) is True
+
+
+def test_a_failed_save_says_save_and_does_not_promote():
+    engine, _, messages = make(voices=FakeStore(OSError("disk full")))
+    label = remembered(engine)
+
+    engine.control("remember", label, "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "save"}]
+    assert engine.registry.can_remember(label) is True
+    assert engine.resolve_alias(label) == label
+
+
+def test_remembering_an_existing_id_renames_it(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+    remembered(engine)
+    engine.control("remember", "1", "Yebin", messages.append)
+    engine.worker.run_all()
+    messages.clear()
+
+    engine.control("remember", "v1", "Yebin K", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "voices": [{"id": "v1", "name": "Yebin K"}]}]
+    store.close()
+
+
+def test_rename_and_forget_a_remembered_voice(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+    remembered(engine)
+    engine.control("remember", "1", "Yebin", messages.append)
+    engine.worker.run_all()
+    messages.clear()
+
+    engine.control("rename", "v1", "Yebin K", messages.append)
+    engine.worker.run_all()
+    assert messages == [{"type": "voices", "voices": [{"id": "v1", "name": "Yebin K"}]}]
+
+    messages.clear()
+    engine.control("forget", "v1", None, messages.append)
+    engine.worker.run_all()
+    new_label = engine.aliases["v1"]
+    assert messages == [{"type": "speakers", "merge": {"v1": new_label}},
+                        {"type": "voices", "voices": []}]
+    assert (store.count, engine.registry.exemplars_of(new_label) != ()) == (0, True)
+    store.close()
+
+
+def test_a_segment_after_remember_carries_the_new_id_and_name(tmp_path):
+    store = open_store(tmp_path)
+    engine, stream, messages = make(voices=store)
+    remembered(engine)
+    engine.control("remember", "1", "Yebin", messages.append)
+    engine.worker.run_all()
+    messages.clear()
+
+    feed(stream, engine, np.concatenate([tone(2.5, 200), silence(1.0)]))
+
+    final = finals(messages)[-1]
+    assert (final["speaker"], final["name"]) == ("v1", "Yebin")
+    store.close()
+
+
+def test_alias_chains_resolve_to_the_current_label():
+    engine, _, _ = make()
+    engine.aliases.update({"2": "3", "3": "v1"})
+
+    assert engine.resolve_alias("2") == "v1"
+    assert engine.resolve_alias("4") == "4"
+    assert engine.resolve_alias(None) is None
+
+
+def test_control_jobs_go_through_the_gpu_worker(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+    label = remembered(engine)
+
+    engine.control("remember", label, "Yebin", messages.append)
+
+    assert messages == [] and engine.worker.has_finals()
+    engine.worker.run_all()
+    assert messages
+    store.close()
+
+
+def test_rename_of_an_unknown_voice_is_ignored():
+    engine, _, messages = make(voices=FakeStore())
+
+    engine.control("rename", "v9", "Nobody", messages.append)
+    engine.worker.run_all()
+
+    assert messages == []
+
+
+def test_forget_of_an_unknown_voice_is_ignored():
+    engine, _, messages = make(voices=FakeStore())
+
+    engine.control("forget", "v9", None, messages.append)
+    engine.worker.run_all()
+
+    assert messages == []
+
+
+@pytest.mark.parametrize("kind, name", [("rename", "Yebin"), ("forget", None)])
+def test_a_failed_rename_or_forget_save_says_save(kind, name):
+    engine, _, messages = make(voices=FakeStore(OSError("disk full")))
+
+    engine.control(kind, "v1", name, messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "save"}]
+
+
+def test_an_unknown_control_kind_does_nothing(tmp_path):
+    store = open_store(tmp_path)
+    engine, _, messages = make(voices=store)
+
+    engine.control("sing", "1", None, messages.append)
+    engine.worker.run_all()
+
+    assert messages == []
+    store.close()
+
+
+def test_speaker_name_is_none_without_memory_even_for_a_voice_id():
+    engine, _, _ = make()
+
+    assert engine.speaker_name("v1") is None
+
+
+def test_a_failed_fold_save_says_save_and_emits_no_merge_or_list(tmp_path, monkeypatch):
+    store = open_store(tmp_path)
+    store.add("Yebin", [AXES[0]], {"en": 2})
+    engine, _, messages = make(voices=store)
+    near = 0.6 * AXES[0] + 0.8 * AXES[1]
+    engine.registry._clusters["1"] = _Cluster("1", _unit(near), votes={"ko": 1}, speech_seconds=12.0)
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "replace_exemplars", fail)
+
+    engine.control("remember", "1", "Someone else", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": "save"}]
+    assert engine.resolve_alias("1") == "1"
+    assert len(engine.registry.exemplars_of("1")) == 1  # nothing merged in memory when the Mac could not save
+    assert len(engine.registry.exemplars_of("v1")) == 1
+    store.close()
+
+
+def test_a_fold_saves_the_merged_exemplars_and_votes(tmp_path):
+    store = open_store(tmp_path)
+    store.add("Yebin", [AXES[0]], {"en": 2})
+    engine, _, messages = make(voices=store)
+    near = 0.6 * AXES[0] + 0.8 * AXES[1]
+    engine.registry._clusters["1"] = _Cluster("1", _unit(near), votes={"ko": 1}, speech_seconds=12.0)
+
+    engine.control("remember", "1", "Someone else", messages.append)
+    engine.worker.run_all()
+
+    saved = store.voices[0]
+    assert (saved.name, len(saved.exemplars), saved.votes) == ("Yebin", 2, {"en": 2, "ko": 1})
+    store.close()
+
+
+@pytest.mark.parametrize("problem, error", [("full", "full"), ("empty", "save"), ("dimension", "save")])
+def test_a_refused_voice_reports_full_only_when_the_store_is_full(problem, error):
+    engine, _, messages = make(voices=FakeStore(ValueError(problem)))
+    engine.registry._clusters["1"] = _Cluster("1", _unit(AXES[0]), speech_seconds=12.0)
+
+    engine.control("remember", "1", "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == [{"type": "voices", "error": error}]
+
+
+def test_rename_of_a_session_label_is_ignored_without_a_voices_list():
+    engine, _, messages = make(voices=FakeStore())
+
+    engine.control("rename", "1", "Yebin", messages.append)
+    engine.worker.run_all()
+
+    assert messages == []
+
+
+def test_forget_of_a_session_label_is_ignored_without_a_voices_list():
+    engine, _, messages = make(voices=FakeStore())
+
+    engine.control("forget", "1", None, messages.append)
+    engine.worker.run_all()
+
+    assert messages == []
+
+
+def test_only_v_followed_by_digits_is_a_voice_id():
+    assert _is_voice_id("v12") is True
+    assert [_is_voice_id(label) for label in ("v", "x12", "v1a", "12", None)] == [False] * 5
