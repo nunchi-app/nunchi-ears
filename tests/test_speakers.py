@@ -3,7 +3,14 @@
 import numpy as np
 import pytest
 
-from nunchi_ears.speakers import SpeakerRegistry, inherited_speaker
+from nunchi_ears.speakers import (
+    MAX_EXEMPLARS,
+    SpeakerRegistry,
+    _Cluster,
+    _unit,
+    inherited_speaker,
+)
+from nunchi_ears.voices import Voice
 
 DIM = 64
 BASIS = np.eye(DIM, dtype=np.float32)
@@ -238,3 +245,230 @@ def test_the_owner_is_the_cluster_with_the_most_owner_language_votes():
     reg.record_language(b, "en", 0.95, 3.0)
 
     assert (reg.role(a, ("en",)), reg.role(b, ("en",))) == ("other", "owner")
+
+
+def remembered_registry() -> SpeakerRegistry:
+    """A registry preloaded with the voice `v1`, whose only exemplar is A."""
+    voice = Voice(
+        id="v1",
+        name="Yebin",
+        exemplars=(np.asarray(A, np.float32),),
+        votes={"en": 1},
+        created="2026-01-01T00:00:00",
+        updated="2026-01-01T00:00:00",
+    )
+    return SpeakerRegistry([voice])
+
+
+@pytest.mark.parametrize("sim", [0.55, 0.6, 0.64])
+def test_a_guest_below_0_65_does_not_take_a_remembered_voice_and_becomes_someone_new(sim):
+    reg = remembered_registry()
+
+    assert reg.match(exactly(sim)) is None
+    assert reg.assign(exactly(sim), seconds=3.0, max_speakers=5) == "1"
+    assert reg.exemplars("v1") == 1
+
+
+@pytest.mark.parametrize("sim", [0.55, 0.64])
+def test_a_short_guest_below_0_65_stays_unknown_rather_than_remembered(sim):
+    reg = remembered_registry()
+
+    assert reg.assign(exactly(sim), seconds=1.5, max_speakers=5) is None
+
+
+def test_close_enough_skips_a_remembered_voice_and_falls_back_to_a_session_voice():
+    reg = remembered_registry()
+    reg.assign(near(B, 0.95), seconds=3.0, max_speakers=5)  # session voice "1" on B
+    # 0.6 to the remembered A (under 0.65) and about 0.5 to B (under JOIN, over NEW): B is "close enough".
+    mixed = 0.6 * A + 0.5 * B + np.sqrt(1 - 0.6**2 - 0.5**2) * BASIS[60]
+
+    assert reg.assign(mixed, seconds=1.2, max_speakers=5) == "1"
+
+
+def test_remembered_voices_not_heard_yet_do_not_fill_the_table():
+    voices = [Voice(id=f"v{i}", name=f"P{i}", exemplars=(np.asarray(BASIS[30 + i], np.float32),), votes={},
+                    created="2026-01-01T00:00:00", updated="2026-01-01T00:00:00") for i in range(6)]
+    reg = SpeakerRegistry(voices)
+
+    assert reg.assign(near(A, 0.95), seconds=3.0, max_speakers=5) == "1"
+
+
+def test_a_guest_at_0_66_takes_a_remembered_voice_without_learning():
+    reg = remembered_registry()
+
+    assert reg.assign(exactly(0.66), seconds=3.0, max_speakers=5) == "v1"
+    assert reg.match(exactly(0.66)) == "v1"
+    assert reg.exemplars("v1") == 1
+
+
+def test_a_remembered_voice_never_learns():
+    reg = remembered_registry()
+
+    for _ in range(20):
+        assert reg.assign(A, seconds=3.0, max_speakers=5) == "v1"
+
+    assert reg.exemplars("v1") == 1
+
+
+def test_can_remember_needs_10_s_of_speech_or_5_exemplars():
+    reg = SpeakerRegistry()
+    label = reg.assign(A, seconds=2.0, max_speakers=5)
+    assert reg.can_remember(label) is False
+
+    for _ in range(8):
+        assert reg.assign(near(A, 0.9), seconds=1.0, max_speakers=5) == label
+
+    assert reg._clusters[label].speech_seconds == pytest.approx(10.0)
+    assert reg.exemplars(label) == 1
+    assert reg.can_remember(label) is True
+
+
+def test_can_remember_at_5_exemplars_below_10_s():
+    reg = SpeakerRegistry()
+    label = reg.assign(A, seconds=2.0, max_speakers=5)
+
+    for _ in range(4):
+        assert reg.assign(A, seconds=1.5, max_speakers=5) == label
+
+    assert reg.exemplars(label) == 5
+    assert reg._clusters[label].speech_seconds == pytest.approx(8.0)
+    assert reg.can_remember(label) is True
+
+
+def test_can_remember_is_false_for_unknown_and_remembered_labels():
+    reg = remembered_registry()
+
+    assert reg.can_remember("missing") is False
+    assert reg.can_remember(None) is False
+    assert reg.can_remember("v1") is False
+
+
+def test_duplicate_of_finds_a_close_remembered_voice_but_not_an_unrelated_one():
+    reg = remembered_registry()
+    # No public call builds a session cluster at 0.6 to a remembered voice: assign returns None
+    # there, so insert the two session clusters directly.
+    reg._clusters["1"] = _Cluster("1", _unit(exactly(0.6)))
+    reg._clusters["2"] = _Cluster("2", _unit(C))
+
+    assert reg.duplicate_of("1") == "v1"
+    assert reg.duplicate_of("2") is None
+    assert reg.duplicate_of("missing") is None
+
+
+def test_promote_rekeys_makes_remembered_and_stops_learning():
+    reg = SpeakerRegistry()
+    label = reg.assign(A, seconds=3.0, max_speakers=5)
+
+    reg.promote(label, "v7")
+
+    assert reg.exemplars_of(label) == ()
+    assert len(reg.exemplars_of("v7")) == 1
+    assert reg._clusters["v7"].remembered is True
+    assert reg._clusters["v7"].persist is True
+    assert reg.can_remember("v7") is False
+    for _ in range(5):
+        assert reg.assign(A, seconds=3.0, max_speakers=5) == "v7"
+    assert len(reg.exemplars_of("v7")) == 1
+
+
+def test_fold_moves_exemplars_and_votes_and_removes_the_session():
+    reg = remembered_registry()
+    label = reg.assign(C, seconds=3.0, max_speakers=5)
+    for _ in range(35):
+        reg.assign(C, seconds=3.0, max_speakers=5)
+    assert reg.exemplars(label) == MAX_EXEMPLARS
+    reg.record_language(label, "ko", 0.95, 3.0)
+    reg.record_language(label, "ko", 0.95, 3.0)
+
+    reg.fold(label, "v1")
+
+    assert reg.exemplars_of(label) == ()
+    assert reg.count == 1
+    assert len(reg.exemplars_of("v1")) == MAX_EXEMPLARS
+    assert reg.votes_of("v1") == {"en": 1, "ko": 2}
+
+
+def test_demote_returns_a_remembered_voice_to_a_learning_session():
+    reg = remembered_registry()
+
+    assert reg.demote("v1") == "1"
+
+    assert reg.exemplars_of("v1") == ()
+    assert reg._clusters["1"].remembered is False
+    assert reg._clusters["1"].persist is False
+    before = len(reg.exemplars_of("1"))
+    assert reg.assign(A, seconds=3.0, max_speakers=5) == "1"
+    assert len(reg.exemplars_of("1")) == before + 1
+
+
+def test_demote_takes_a_fresh_session_label_that_later_speakers_never_reuse():
+    reg = remembered_registry()
+    assert reg.assign(B, seconds=3.0, max_speakers=5) == "1"
+
+    assert reg.demote("v1") == "2"
+    assert reg.assign(C, seconds=3.0, max_speakers=5) == "3"
+    assert reg.demote("v9") is None
+
+
+def test_unknown_labels_and_none_are_tolerated():
+    reg = remembered_registry()
+
+    reg.record_language(None, "en", 0.95, 3.0)
+    reg.record_language("missing", "en", 0.95, 3.0)
+
+    assert reg.prior(None, ("en",)) is None
+    assert reg.prior("missing", ("en",)) is None
+    assert reg.role(None, ("en",)) is None
+    assert reg.role("missing", ("en",)) is None
+    assert reg.exemplars_of(None) == ()
+    assert reg.exemplars_of("missing") == ()
+    assert reg.votes_of(None) == {}
+    assert reg.votes_of("missing") == {}
+
+
+def test_a_new_session_speaker_matches_at_the_join_threshold():
+    reg = SpeakerRegistry()
+    reg.assign(A, seconds=2.0, max_speakers=5)
+
+    assert reg.match(exactly(0.6)) == "1"
+
+
+def test_a_remembered_voice_heard_this_session_fills_a_table_seat():
+    reg = remembered_registry()
+    assert reg.assign(exactly(0.66), seconds=0.8, max_speakers=1) == "v1"
+
+    assert reg.assign(exactly(0.2), seconds=3.0, max_speakers=1) is None
+
+
+def test_duplicate_of_a_remembered_voice_never_matches_itself():
+    reg = remembered_registry()
+
+    assert reg.duplicate_of("v1") is None
+
+
+def test_duplicate_of_keeps_the_first_of_two_equal_remembered_voices():
+    voices = [
+        Voice(id="v1", name="One", exemplars=(np.asarray(A, np.float32),), votes={},
+              created="2026-01-01T00:00:00", updated="2026-01-01T00:00:00"),
+        Voice(id="v2", name="Two", exemplars=(np.asarray(B, np.float32),), votes={},
+              created="2026-01-01T00:00:00", updated="2026-01-01T00:00:00"),
+    ]
+    reg = SpeakerRegistry(voices)
+    reg._clusters["1"] = _Cluster("1", _unit((A + B) / np.sqrt(2)))
+
+    assert reg.duplicate_of("1") == "v1"
+
+
+def test_duplicate_of_accepts_a_best_score_of_exactly_0_55():
+    reg = remembered_registry()
+    reg._clusters["1"] = _Cluster("1", _unit(exactly(0.55)))
+
+    assert reg.duplicate_of("1") == "v1"
+
+
+def test_fold_ignores_a_missing_session_or_target():
+    reg = remembered_registry()
+    session = reg.assign(C, seconds=3.0, max_speakers=5)
+
+    assert reg.fold("missing", "v1") is None
+    assert reg.fold(session, "missing") is None
