@@ -270,7 +270,7 @@ def test_a_capped_decode_under_1_s_of_speech_is_not_redone():
     assert hyp.capped and not retried and asr.encodes == [False]
 
 
-def test_the_retry_log_names_the_reason(caplog):
+def test_the_retry_log_names_the_reason_and_a_collapsed_loop_is_not_redone(caplog):
     caplog.set_level(logging.INFO, logger="nunchi_ears.asr")
     capped = KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(2.0))))
     transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": capped}), "audio", 2.0, ("ko", "en"))
@@ -278,12 +278,10 @@ def test_the_retry_log_names_the_reason(caplog):
     assert any("hit the token cap" in record.getMessage() for record in caplog.records)
 
     caplog.clear()
-    looping = KO._replace(tokens=("말0",) + ("가", "나") * 8)  # no clean period: cut_repeat keeps it
-    transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": looping}), "audio", 2.0, ("ko", "en"))
+    looping = KO._replace(tokens=("말0",) + ("가", "나") * 8)
+    _, _, retried = transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": looping}), "audio", 2.0, ("ko", "en"))
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("looped" in message for message in messages)
-    assert not any("hit the token cap" in message for message in messages)
+    assert not retried and not caplog.records
 
 
 def test_a_clean_decode_is_not_redone():
@@ -338,3 +336,20 @@ def test_exactly_1_s_of_speech_is_long_enough_to_redo():
     _, _, retried = transcribe(asr, "audio", 1.0, ("ko",))
 
     assert retried
+
+
+def test_unloop_cuts_a_repeat_of_the_whole_sentence_and_a_loop_at_the_end():
+    from nunchi_ears.asr import unloop
+
+    sentence = ("오늘", "저녁", "맛있었어요")
+    assert unloop(sentence * 3) == sentence
+    tail_loop = ("I", "really", "love", "it.", "I", "will", "bring...") + ("I", "will", "bring...") * 10
+    assert unloop(tail_loop) == ("I", "really", "love", "it.", "I", "will", "bring...")
+
+
+def test_a_decode_that_loops_at_a_mid_word_cut_is_not_redone():
+    looped = KO._replace(tokens=("말0", "말1") + ("가", "나", "다") * 20)
+
+    hyp, _, retried = transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": looped}), "audio", 4.0, ("ko", "en"))
+
+    assert hyp.tokens == ("말0", "말1", "가", "나", "다") and not hyp.capped and not retried

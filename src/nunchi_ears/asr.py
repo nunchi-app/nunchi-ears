@@ -12,7 +12,7 @@ from mlx_whisper.decoding import DecodingOptions, decode
 from mlx_whisper.load_models import load_model
 from mlx_whisper.tokenizer import get_tokenizer
 
-from .filters import _looping, script_ok
+from .filters import collapse_loops, script_ok
 from .models import whisper_path
 
 log = logging.getLogger(__name__)
@@ -118,6 +118,11 @@ def cut_repeat(tokens) -> tuple:
     return tuple(tokens)
 
 
+def unloop(tokens) -> tuple:
+    """A trimmed decode either repeats the whole sentence or, when the audio was cut mid-word, its last words."""
+    return tuple(collapse_loops(cut_repeat(tokens)))
+
+
 def decode_with_fallback(asr, features, language: str, max_tokens=None) -> Hypothesis:
     """Temperature 0.0, then 0.4 for a looping or unsure decode that is not silence."""
     cap = {"max_tokens": max_tokens} if max_tokens is not None else {}
@@ -125,7 +130,7 @@ def decode_with_fallback(asr, features, language: str, max_tokens=None) -> Hypot
     if (hyp.compression_ratio > 2.4 or hyp.avg_logprob < -1.0) and hyp.no_speech_prob <= 0.6:
         hyp = asr.decode(features, language, RETRY_TEMPERATURE, **cap)
     if max_tokens is not None:
-        tokens = cut_repeat(hyp.tokens)
+        tokens = unloop(hyp.tokens)
         # A repeat cut cleanly is fine; only a decode still at the cap after the cut has looped.
         hyp = hyp._replace(text=asr.tokenizer.decode(tokens), tokens=tokens, capped=len(tokens) >= max_tokens)
     log.debug("decoded %s: logprob %.2f no-speech %.2f %r", language, hyp.avg_logprob, hyp.no_speech_prob, hyp.text)
@@ -146,9 +151,9 @@ def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None 
     """Final decode within a token cap, redone on the full window if it looped."""
     best, probability = _final(asr, asr.encode(audio), speech_seconds, languages, prior,
                                token_cap(speech_seconds))
-    if best is not None and speech_seconds >= RETRY_MIN_S and (best.capped or _looping(best.tokens)):
-        reason = "hit the token cap" if best.capped else "looped"
-        log.info("trimmed decode %s (%.2f s of speech); redone with the full window", reason, speech_seconds)
+    # Loops are already collapsed (unloop); only a decode still at the cap is redone.
+    if best is not None and speech_seconds >= RETRY_MIN_S and best.capped:
+        log.info("trimmed decode hit the token cap (%.2f s of speech); redone with the full window", speech_seconds)
         best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior, None)
         return Transcript(best, probability, True)
     return Transcript(best, probability, False)
@@ -179,6 +184,6 @@ def transcribe_partial(asr, audio, languages, locked: str | None, abandon=lambda
         probs = asr.language_probs(features, languages)
         locked = max(languages, key=probs.get)
     hyp = asr.decode(features, locked, 0.0, max_tokens=token_cap(len(audio) / 16000))
-    tokens = cut_repeat(hyp.tokens)
+    tokens = unloop(hyp.tokens)
     hyp = hyp._replace(text=asr.tokenizer.decode(tokens), tokens=tokens)
     return hyp if script_ok(hyp.text, locked) else hyp._replace(text="")
