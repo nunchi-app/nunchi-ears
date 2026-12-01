@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import signal
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -84,9 +86,17 @@ class FakeEngine:
 
 class FakeProc:
     terminated = False
+    killed = False
 
     def terminate(self):
         self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        self.waited_with = timeout
+        return 0
 
 
 async def _run(tunnel, extra_origin):
@@ -125,6 +135,69 @@ def test_serve_with_a_tunnel_prints_the_wss_url_and_stops_the_tunnel(capsys):
 
     assert "URL:    wss://quiet-lamp.trycloudflare.com" in capsys.readouterr().out
     assert proc.terminated
+    assert proc.waited_with == cli.TUNNEL_STOP_S  # stopped through stop_tunnel, not a bare terminate
+    assert not proc.killed
+
+
+class DrainingFakeProc(FakeProc):
+    def __init__(self):
+        self.waits = 0
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        if self.waits == 1:
+            raise subprocess.TimeoutExpired("cloudflared", timeout)
+        return 0
+
+
+def test_stop_tunnel_kills_a_tunnel_that_ignores_terminate():
+    proc = DrainingFakeProc()
+
+    cli.stop_tunnel(proc)
+
+    assert proc.terminated
+    assert proc.killed
+
+
+def test_stop_tunnel_waits_two_seconds_for_a_clean_exit():
+    proc = FakeProc()
+
+    cli.stop_tunnel(proc)
+
+    assert proc.terminated
+    assert not proc.killed
+    assert proc.waited_with == 2
+
+
+def test_a_second_sigterm_cannot_interrupt_the_shutdown():
+    original = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(signal.SIGTERM, cli._interrupt_once)
+        with pytest.raises(KeyboardInterrupt):
+            cli._interrupt_once(signal.SIGTERM, None)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+def test_main_stops_on_sigterm_like_ctrl_c(monkeypatch, capsys):
+    original = signal.getsignal(signal.SIGTERM)
+    handlers = []
+
+    async def fake(args, engine, token):
+        handlers.append(signal.getsignal(signal.SIGTERM))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "load_or_create_token", lambda rotate=False: "t" * 32)
+    monkeypatch.setattr(cli, "build_engine", lambda: SimpleNamespace(voices=None))
+    monkeypatch.setattr(cli, "serve", fake)
+    try:
+        cli.main([])
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+    assert handlers == [cli._interrupt_once]
+    assert "Stopped." in capsys.readouterr().out
 
 
 def test_forget_voices_flag_defaults_to_off():

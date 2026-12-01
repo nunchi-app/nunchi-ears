@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import signal
+import subprocess
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -20,6 +21,7 @@ from .voices import VoiceStore, forget_all
 PWA_URL = "https://nunchi-app.github.io/nunchi/"
 VOICES_LOCK = "~/.config/nunchi-ears/voices.lock"
 MEMORY_OFF = f"Voice memory off: another nunchi-ears holds {VOICES_LOCK}"
+TUNNEL_STOP_S = 2
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -89,6 +91,22 @@ def _voice_count(engine) -> int | None:
     return voices.count if voices is not None else None
 
 
+def stop_tunnel(proc, timeout: float = TUNNEL_STOP_S):
+    """Stop cloudflared, kill it if it is still draining connections after timeout seconds."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _interrupt_once(signum, frame):
+    """The first SIGTERM stops the server like Ctrl+C, later ones are ignored so they cannot cut the cleanup short."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
     """Run until `stop` (an awaitable) completes; forever by default."""
     record_dir = Path(args.record) if args.record else None
@@ -102,7 +120,7 @@ async def serve(args, engine, token: str, tunnel=start_tunnel, stop=None):
             await (stop or asyncio.get_running_loop().create_future())
         finally:
             if proc:
-                proc.terminate()
+                stop_tunnel(proc)
 
 
 def _forget_voices():
@@ -120,7 +138,7 @@ def main(argv=None):
         return
     token = load_or_create_token(rotate=args.rotate_token)
     engine = build_engine()
-    signal.signal(signal.SIGTERM, signal.default_int_handler)  # stop the tunnel on kill, as on Ctrl+C
+    signal.signal(signal.SIGTERM, _interrupt_once)  # stop the tunnel on kill, as on Ctrl+C; pkill and uv may each send one
     try:
         asyncio.run(serve(args, engine, token))
     except KeyboardInterrupt:
