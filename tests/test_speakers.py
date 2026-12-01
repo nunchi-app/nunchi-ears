@@ -9,6 +9,7 @@ from nunchi_ears.speakers import (
     _Cluster,
     _unit,
     inherited_speaker,
+    new_min_seconds,
 )
 from nunchi_ears.voices import Voice
 
@@ -40,6 +41,22 @@ def test_no_speaker_is_created_from_under_2_s_of_speech():
     reg.assign(A, seconds=2.0, max_speakers=5)
     assert reg.assign(B, seconds=1.9, max_speakers=5) is None  # unknown: too short to be someone new
     assert reg.count == 1
+
+
+@pytest.mark.parametrize("max_speakers, seconds", [(1, 1.0), (2, 1.0), (3, 2.0), (5, 2.0)])
+def test_a_two_person_table_starts_a_speaker_from_1_s_and_larger_tables_from_2_s(max_speakers, seconds):
+    assert new_min_seconds(max_speakers) == seconds
+
+
+def test_on_a_two_person_table_one_second_lines_start_both_people_and_no_third():
+    reg = SpeakerRegistry()
+
+    assert reg.assign(A, seconds=0.99, max_speakers=2) is None
+    first = reg.assign(A, seconds=1.0, max_speakers=2)
+    second = reg.assign(B, seconds=1.0, max_speakers=2)
+
+    assert (first, second) == ("1", "2")
+    assert reg.assign(C, seconds=3.0, max_speakers=2) is None  # the table is full
 
 
 def test_a_short_segment_close_to_a_speaker_gets_that_speaker_without_learning():

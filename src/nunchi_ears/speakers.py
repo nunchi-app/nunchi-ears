@@ -17,6 +17,9 @@ MIN_EMBED_S = 1.0  # shorter segments never start or teach a speaker; from SHORT
 SHORT_EMBED_S = 0.5  # shortest line that is matched
 SHORT_JOIN = 0.65  # stricter than JOIN because short embeddings are noisy
 NEW_MIN_S = 2.0
+# Two people: short turns are the norm and the second voice is the only new one possible. On the owner's
+# recorded conversation his lines carried 0.3-1.2 s of speech, so 2 s left him without a speaker.
+NEW_MIN_S_PAIR = 1.0
 LEARN_MIN_S = 1.5
 LEARN_MARGIN = 0.1
 MAX_EXEMPLARS = 30
@@ -41,6 +44,11 @@ class CamppEmbedder:
         stream.accept_waveform(SR, audio)
         stream.input_finished()
         return np.array(self._extractor.compute(stream), np.float32)
+
+
+def new_min_seconds(max_speakers: int) -> float:
+    """Least speech that may start a new speaker: shorter on a two-person table."""
+    return NEW_MIN_S_PAIR if max_speakers <= 2 else NEW_MIN_S
 
 
 def inherited_speaker(gap_seconds: float, previous: str | None) -> str | None:
@@ -134,7 +142,7 @@ class SpeakerRegistry:
         # A remembered voice under its own threshold is not this person: it neither blocks a new
         # speaker nor takes the segment as "close enough", so only session voices count here.
         score, session = next(((s, c) for s, c in ranked if not c.remembered), (-1.0, None))
-        if score < NEW and seconds >= NEW_MIN_S and self._active() < max_speakers:
+        if score < NEW and seconds >= new_min_seconds(max_speakers) and self._active() < max_speakers:
             return self._create(embedding, seconds)
         # Close enough to someone: theirs, without learning. Unlike everyone and unable to be someone
         # new (too short, or the table is full): unknown, never the least unlike person.
