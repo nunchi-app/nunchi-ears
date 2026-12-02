@@ -12,7 +12,7 @@ from mlx_whisper.decoding import DecodingOptions, decode
 from mlx_whisper.load_models import load_model
 from mlx_whisper.tokenizer import get_tokenizer
 
-from .filters import collapse_loops, script_ok
+from .filters import collapse_loops, leak, script_ok
 from .models import whisper_path
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ MIN_CTX_S = 8.0  # smallest encoder window, in seconds
 TOKENS_PER_S = 15  # real fast Korean speech runs past 8 tokens per second
 TOKENS_BASE = 10
 RETRY_MIN_S = 1.0
+PROMPT_TOKENS = 100  # whole pieces only, so the prompt never spills past mlx-whisper's window
 
 
 _original_features = _decoding.DecodingTask._get_audio_features
@@ -98,12 +99,30 @@ class WhisperASR:
         ids = mx.array([self.tokenizer.to_language_token(lang) for lang in languages])
         return dict(zip(languages, np.array(mx.softmax(logits[ids].astype(mx.float32))).tolist()))
 
-    def decode(self, features: mx.array, language: str, temperature: float, max_tokens=None) -> Hypothesis:
+    def prompt(self, terms) -> str | None:
+        """The listed pieces joined with ", ", while the encoded length stays under PROMPT_TOKENS."""
+        parts: list[str] = []
+        for term in terms:
+            candidate = ", ".join(parts + [term])
+            if len(self.tokenizer.encode(candidate)) >= PROMPT_TOKENS:
+                break
+            parts.append(term)
+        return ", ".join(parts) or None
+
+    def no_speech(self, features: mx.array) -> float:
+        """Promptless no-speech probability at start-of-transcript."""
+        logits = self.model.logits(mx.array([[self.tokenizer.sot]]), features[None])[0, 0]
+        return float(mx.softmax(logits.astype(mx.float32))[self.tokenizer.no_speech])
+
+    def decode(self, features: mx.array, language: str, temperature: float, max_tokens=None,
+               prompt=None) -> Hypothesis:
         # (1500, n_state) features make mlx-whisper skip its own encoder pass.
         options = DecodingOptions(language=language, temperature=temperature, without_timestamps=True,
+                                  prompt=prompt,
                                   **({"sample_len": max_tokens} if max_tokens is not None else {}))
         r = decode(self.model, features, options)
-        return Hypothesis(r.text, tuple(r.tokens), language, r.avg_logprob, r.no_speech_prob, r.compression_ratio)
+        no_speech = self.no_speech(features) if prompt else r.no_speech_prob
+        return Hypothesis(r.text, tuple(r.tokens), language, r.avg_logprob, no_speech, r.compression_ratio)
 
 
 def token_cap(speech_seconds: float) -> int:
@@ -123,12 +142,13 @@ def unloop(tokens) -> tuple:
     return tuple(collapse_loops(cut_repeat(tokens)))
 
 
-def decode_with_fallback(asr, features, language: str, max_tokens=None) -> Hypothesis:
-    """Temperature 0.0, then 0.4 for a looping or unsure decode that is not silence."""
+def decode_with_fallback(asr, features, language: str, max_tokens=None, terms=(), prompt=None) -> Hypothesis:
+    """Temperature 0.0, then 0.4 for a looping or unsure decode that is not silence or a leak."""
     cap = {"max_tokens": max_tokens} if max_tokens is not None else {}
-    hyp = asr.decode(features, language, 0.0, **cap)
-    if (hyp.compression_ratio > 2.4 or hyp.avg_logprob < -1.0) and hyp.no_speech_prob <= 0.6:
-        hyp = asr.decode(features, language, RETRY_TEMPERATURE, **cap)
+    hyp = asr.decode(features, language, 0.0, prompt=prompt, **cap)
+    unsure = hyp.compression_ratio > 2.4 or hyp.avg_logprob < -1.0
+    if unsure and hyp.no_speech_prob <= 0.6 and not leak(hyp.text, hyp.avg_logprob, terms):
+        hyp = asr.decode(features, language, RETRY_TEMPERATURE, prompt=prompt, **cap)
     if max_tokens is not None:
         tokens = unloop(hyp.tokens)
         # A repeat cut cleanly is fine; only a decode still at the cap after the cut has looped.
@@ -147,24 +167,28 @@ def _score(hyp: Hypothesis, probs: dict) -> float:
     return hyp.avg_logprob + LANGUAGE_WEIGHT * math.log(max(probs[hyp.language], 1e-6))
 
 
-def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None = None) -> Transcript:
+def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None = None,
+               terms=()) -> Transcript:
     """Final decode within a token cap, redone on the full window if it looped."""
+    prompt = asr.prompt(terms)
     best, probability = _final(asr, asr.encode(audio), speech_seconds, languages, prior,
-                               token_cap(speech_seconds))
+                               token_cap(speech_seconds), terms, prompt)
     # Loops are already collapsed (unloop); only a decode still at the cap is redone.
     if best is not None and speech_seconds >= RETRY_MIN_S and best.capped:
         log.info("trimmed decode hit the token cap (%.2f s of speech); redone with the full window", speech_seconds)
-        best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior, None)
+        best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior,
+                                   None, terms, prompt)
         return Transcript(best, probability, True)
     return Transcript(best, probability, False)
 
 
-def _final(asr, features, speech_seconds: float, languages, prior: dict | None, max_tokens):
+def _final(asr, features, speech_seconds: float, languages, prior: dict | None, max_tokens,
+           terms=(), prompt=None):
     probs = _mix(asr.language_probs(features, languages), prior)
     log.debug("%.2f s of speech, language probabilities %s", speech_seconds, probs)
     ranked = sorted(languages, key=probs.get, reverse=True)[:2]
-    candidates = (decode_with_fallback(asr, features, lang, max_tokens) for lang in ranked)
-    valid = (h for h in candidates if script_ok(h.text, h.language))
+    candidates = (decode_with_fallback(asr, features, lang, max_tokens, terms, prompt) for lang in ranked)
+    valid = (h for h in candidates if script_ok(h.text, h.language, terms))
     if probs[ranked[0]] < SURE or speech_seconds < SHORT_S:  # one language: max of one
         best = max(valid, key=lambda h: _score(h, probs), default=None)
     else:
@@ -172,18 +196,20 @@ def _final(asr, features, speech_seconds: float, languages, prior: dict | None, 
     return best, (probs[best.language] if best else 0.0)
 
 
-def transcribe_partial(asr, audio, languages, locked: str | None, abandon=lambda: False) -> Hypothesis | None:
+def transcribe_partial(asr, audio, languages, locked: str | None, abandon=lambda: False,
+                       terms=()) -> Hypothesis | None:
     """Cheap live decode in the locked language (detected on the first partial).
 
     Returns None when `abandon()` turns true during the encoder pass (a final is waiting).
     """
+    prompt = asr.prompt(terms)
     features = asr.encode(audio)
     if abandon():
         return None
     if locked is None:
         probs = asr.language_probs(features, languages)
         locked = max(languages, key=probs.get)
-    hyp = asr.decode(features, locked, 0.0, max_tokens=token_cap(len(audio) / 16000))
+    hyp = asr.decode(features, locked, 0.0, max_tokens=token_cap(len(audio) / 16000), prompt=prompt)
     tokens = unloop(hyp.tokens)
     hyp = hyp._replace(text=asr.tokenizer.decode(tokens), tokens=tokens)
-    return hyp if script_ok(hyp.text, locked) else hyp._replace(text="")
+    return hyp if script_ok(hyp.text, locked, terms) else hyp._replace(text="")

@@ -331,12 +331,13 @@ class AudioStream:
         started = _now()
         audio = peak_normalise(audio)
         hyp = transcribe_partial(self._engine.asr, audio, self._hello.languages, state.language,
-                                 abandon=lambda: state.final is not None or self._engine.worker.has_finals())
+                                 abandon=lambda: state.final is not None or self._engine.worker.has_finals(),
+                                 terms=self._hello.terms)
         if hyp is None:
             return
         state.language = hyp.language
         if state.final is None and not hallucination(hyp.text, hyp.tokens, seconds, hyp.avg_logprob,
-                                                      hyp.no_speech_prob):
+                                                      hyp.no_speech_prob, terms=self._hello.terms):
             if not state.speaker_known:
                 state.speaker = self._engine.registry.match(self._engine.embedder(audio))
                 state.speaker_known = True
@@ -378,11 +379,12 @@ class AudioStream:
         started = _now()
         waited = started - queued
         transcript = transcribe(self._engine.asr, piece.audio, piece.speech_seconds,
-                                self._hello.languages, prior)
+                                self._hello.languages, prior, terms=self._hello.terms)
         asr_seconds = _now() - started
         hyp = transcript.hypothesis
         reason = "script" if hyp is None else hallucination(
-            hyp.text, hyp.tokens, piece.speech_seconds, hyp.avg_logprob, hyp.no_speech_prob)
+            hyp.text, hyp.tokens, piece.speech_seconds, hyp.avg_logprob, hyp.no_speech_prob,
+            terms=self._hello.terms)
         log.debug("piece %s: %.2f s of speech, speaker %s", seg_id, piece.speech_seconds, speaker)
         if reason:
             log.info("dropped segment %s (%s): %r", seg_id, reason, hyp and hyp.text)

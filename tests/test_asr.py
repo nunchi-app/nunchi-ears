@@ -6,7 +6,16 @@ from types import SimpleNamespace
 import pytest
 
 from nunchi_ears import asr as asr_module
-from nunchi_ears.asr import Hypothesis, cut_repeat, token_cap, transcribe, transcribe_partial, window_frames
+from nunchi_ears.asr import (
+    Hypothesis,
+    WhisperASR,
+    cut_repeat,
+    decode_with_fallback,
+    token_cap,
+    transcribe,
+    transcribe_partial,
+    window_frames,
+)
 
 KO = Hypothesis("오늘 저녁 맛있었어요", ("오늘", "저녁", "맛있었어요"), "ko", -0.2, 0.01, 1.2)
 EN = Hypothesis("Dinner was great", ("Dinner", "was", "great"), "en", -0.3, 0.01, 1.1)
@@ -24,8 +33,11 @@ class FakeASR:
 
     def __init__(self, probs, script):
         self.probs, self.script = probs, script
-        self.encodes, self.decodes = [], []
+        self.encodes, self.decodes, self.prompts = [], [], []
         self.tokenizer = FakeTokenizer()
+
+    def prompt(self, terms):
+        return ", ".join(terms) or None
 
     def encode(self, audio, full=False):
         self.encodes.append(full)
@@ -35,9 +47,10 @@ class FakeASR:
         assert features == "features"
         return {lang: self.probs[lang] for lang in languages}
 
-    def decode(self, features, language, temperature, max_tokens=None):
+    def decode(self, features, language, temperature, max_tokens=None, prompt=None):
         assert features == "features"
         self.decodes.append((language, temperature, max_tokens))
+        self.prompts.append(prompt)
         return self.script.get((language, temperature)) or self.script[language]
 
 
@@ -353,3 +366,67 @@ def test_a_decode_that_loops_at_a_mid_word_cut_is_not_redone():
     hyp, _, retried = transcribe(FakeASR({"ko": 0.95, "en": 0.05}, {"ko": looped}), "audio", 4.0, ("ko", "en"))
 
     assert hyp.tokens == ("말0", "말1", "가", "나", "다") and not hyp.capped and not retried
+
+
+class CharTokenizer:
+    """One token per character, so the prompt budget is easy to follow."""
+
+    def encode(self, text):
+        return list(range(len(text)))
+
+
+def test_prompt_joins_whole_pieces_under_the_budget_and_drops_the_rest():
+    asr = WhisperASR.__new__(WhisperASR)
+    asr.tokenizer = CharTokenizer()
+    first, second, third = "a" * 40, "b" * 40, "c" * 40  # 40 + 2 + 40 + 2 + 40 > 100
+
+    assert asr.prompt((first, second, third)) == f"{first}, {second}"
+    assert asr.prompt(()) is None
+    assert asr.prompt(("d" * 100,)) is None
+
+
+def test_decode_passes_the_prompt_and_replaces_no_speech(monkeypatch):
+    options = []
+
+    def fake_decode(model, features, decoding_options):
+        options.append(decoding_options)
+        return SimpleNamespace(text="Yebin", tokens=(1,), avg_logprob=-0.2, no_speech_prob=0.1,
+                               compression_ratio=1.0)
+
+    monkeypatch.setattr(asr_module, "decode", fake_decode)
+    asr = WhisperASR.__new__(WhisperASR)
+    asr.model = None
+    asr.no_speech = lambda features: 0.7
+
+    prompted = asr.decode("features", "en", 0.0, prompt="Yebin")
+    plain = asr.decode("features", "en", 0.0)
+
+    assert [option.prompt for option in options] == ["Yebin", None]
+    assert (prompted.no_speech_prob, plain.no_speech_prob) == (0.7, 0.1)
+
+
+def test_a_leak_is_not_retried():
+    leak = Hypothesis("Yebin", ("Yebin",), "en", -1.4, 0.1, 2.6)
+    asr = FakeASR({"en": 0.95}, {"en": leak})
+
+    hyp = decode_with_fallback(asr, "features", "en", terms=("Yebin",), prompt="Yebin")
+
+    assert hyp == leak and asr.decodes == [("en", 0.0, None)] and asr.prompts == ["Yebin"]
+
+
+def test_transcribe_passes_the_prompt_and_terms_to_every_decode():
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    hyp, _, _ = transcribe(asr, "audio", 2.0, ("ko", "en"), terms=("Yebin", "냄새"))
+
+    assert hyp == KO and set(asr.prompts) == {"Yebin, 냄새"}
+
+
+def test_a_partial_with_a_listed_hangul_word_is_kept():
+    text = "Dinner was 김치"
+    asr = FakeASR({"en": 0.95, "ko": 0.05},
+                  {"en": Hypothesis(text, tuple(text.split()), "en", -0.2, 0.01, 1.0)})
+
+    hyp = transcribe_partial(asr, "audio", ("en",), locked="en", terms=("김치",))
+
+    assert hyp.text == text and asr.prompts == ["김치"]

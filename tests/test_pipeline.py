@@ -46,8 +46,12 @@ class FakeTokenizer:
 class FakeASR:
     def __init__(self):
         self.bad = False
-        self.calls = []
+        self.leak = False
+        self.calls, self.prompts = [], []
         self.tokenizer = FakeTokenizer()
+
+    def prompt(self, terms):
+        return ", ".join(terms) or None
 
     def encode(self, audio, full=False):
         return voice_of(audio)
@@ -55,8 +59,11 @@ class FakeASR:
     def language_probs(self, voice, languages):
         return {lang: VOICES[voice][1].get(lang, 0.0) for lang in languages}
 
-    def decode(self, voice, language, temperature, max_tokens=None):
+    def decode(self, voice, language, temperature, max_tokens=None, prompt=None):
         self.calls.append((voice, language))
+        self.prompts.append(prompt)
+        if self.leak:
+            return Hypothesis("Yebin", ("Yebin",), language, -1.4, 0.1, 1.0)
         if self.bad:
             text = "시청해 주셔서 감사합니다"
             return Hypothesis(text, tuple(text.split()), language, -0.8, 0.1, 1.0)
@@ -119,12 +126,12 @@ def silence(seconds):
     return np.zeros(int(seconds * RATE))
 
 
-def make(diarizer=None, languages=("ko", "en"), max_speakers=5, voices=None):
+def make(diarizer=None, languages=("ko", "en"), max_speakers=5, voices=None, terms=()):
     worker = StepWorker()
     engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0], diarizer, worker,
                     voices=voices)
     messages = []
-    stream = engine.open(Hello(RATE, languages, max_speakers), messages.append)
+    stream = engine.open(Hello(RATE, languages, max_speakers, terms), messages.append)
     return engine, stream, messages
 
 
@@ -154,6 +161,36 @@ def test_one_utterance_gives_partials_then_one_final_with_the_same_id():
     assert {m["id"] for m in partials} == {"1"}
     assert [m["speaker"] for m in partials] == [None] * 4  # nobody known before the first final
     assert partials[0]["text"] == "오늘 저녁 정말 맛있었어요"
+
+
+def test_terms_reach_every_partial_and_final_decode():
+    engine, stream, _ = make(terms=("Yebin", "냄새"))
+
+    feed(stream, engine, np.concatenate([tone(2.5, 440), silence(1.0)]))
+
+    assert set(engine.asr.prompts) == {"Yebin, 냄새"}
+
+
+def test_a_listed_prompt_leak_is_dropped_by_the_pipeline():
+    engine, stream, messages = make(terms=("Yebin",))
+    engine.asr.leak = True
+
+    feed(stream, engine, np.concatenate([tone(2.5, 440), silence(1.0)]))
+
+    assert messages == []
+
+
+def test_a_listed_hangul_word_survives_the_pipeline_script_check():
+    engine, stream, messages = make(terms=("김치",))
+
+    def decode(voice, language, temperature, max_tokens=None, prompt=None):
+        text = "Dinner was 김치"
+        return Hypothesis(text, tuple(text.split()), language, -0.2, 0.01, 1.1)
+
+    engine.asr.decode = decode
+    feed(stream, engine, np.concatenate([tone(2.5, 440), silence(1.0)]))
+
+    assert finals(messages)[-1]["text"] == "Dinner was 김치"
 
 
 def test_partials_of_a_known_speaker_carry_the_label_and_role():

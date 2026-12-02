@@ -7,6 +7,8 @@ from nunchi_ears.filters import (
     hallucination,
     hangul_ratio,
     hangul_word_share,
+    leak,
+    listed_hangul,
     script_ok,
 )
 
@@ -76,8 +78,8 @@ def test_hangul_word_share_counts_korean_words(text, share):
 GOOD = {"avg_logprob": -0.3, "no_speech_prob": 0.05}
 
 
-def guard(text, seconds, tokens=None, **scores):
-    return hallucination(text, tokens or text.split(), seconds, **{**GOOD, **scores})
+def guard(text, seconds, tokens=None, terms=(), **scores):
+    return hallucination(text, tokens or text.split(), seconds, **{**GOOD, **scores}, terms=terms)
 
 
 @pytest.mark.parametrize(
@@ -160,3 +162,58 @@ def test_collapse_handles_multi_token_runs():
 
 def test_collapsing_exactly_half_is_not_a_loop():
     assert guard("네 네 네 네 알겠어요 진짜", 3.0) is None  # 6 tokens, 3 removed
+
+
+@pytest.mark.parametrize(
+    "word, terms, listed",
+    [
+        ("예빈", ("예빈",), True),
+        ("예빈아", ("예빈",), True),
+        ("김치를", ("김치",), True),
+        ("김치에서", ("김치",), True),  # exactly 2 syllables past the term
+        ("예빈어머니", ("예빈",), False),  # 3 syllables past the term
+        ("냄새", ("김치",), False),
+        ("예빈", ("Yebin",), False),  # a Latin term does not cover Hangul
+    ],
+)
+def test_listed_hangul_allows_at_most_two_trailing_syllables(word, terms, listed):
+    assert listed_hangul(word, terms) is listed
+
+
+@pytest.mark.parametrize(
+    "text, lang, terms, ok",
+    [
+        ("Yebin, can you pass me the 김치 please?", "en", ("김치",), True),
+        ("Yebin, 예빈아, dinner is ready", "en", ("예빈",), True),
+        ("Yebin, 김치를 please", "en", ("김치",), True),
+        ("Yebin, 김치먹자요", "en", ("김치",), False),  # 3 syllables past the term
+        ("Yebin, 냄새", "en", (), False),
+        ("Yebin, 냄새", "en", ("김치",), False),
+        ("냄새", "en", ("냄새",), False),  # listed Hangul only: no Latin word
+        ("NEMSEE coming from the kitchen", "en", ("냄새",), True),  # no Hangul passes as before
+        ("예빈아, 밥 먹었어?", "ko", ("예빈",), True),  # Korean is unchanged
+    ],
+)
+def test_script_ok_allows_only_listed_hangul_in_other_languages(text, lang, terms, ok):
+    assert script_ok(text, lang, terms) is ok
+
+
+@pytest.mark.parametrize(
+    "text, avg_logprob, terms, leaked",
+    [
+        ("김치", -0.04, ("김치",), False),  # measured real speech
+        ("김치", -1.40, ("김치",), True),  # measured prompt leak
+        ("Yebin", -1.40, ("Yebin",), True),
+        ("예빈아", -1.40, ("예빈",), True),
+        ("Yebin, 김치 is good", -1.40, ("Yebin", "김치"), False),  # a mixed line is never a leak
+        ("김치", -1.40, (), False),
+        ("", -1.40, ("김치",), False),
+    ],
+)
+def test_leak_needs_only_listed_words_and_a_low_logprob(text, avg_logprob, terms, leaked):
+    assert leak(text, avg_logprob, terms) is leaked
+
+
+def test_hallucination_reports_a_listed_prompt_leak():
+    assert guard("김치", 2.0, terms=("김치",), avg_logprob=-1.4) == "listed"
+    assert guard("김치", 2.0, terms=("김치",), avg_logprob=-0.04) is None
