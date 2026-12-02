@@ -86,13 +86,17 @@ network requests apart from the tunnel.
 
 ## Protocol v1
 
-Client → server: `{"type":"hello","token":"…","sampleRate":48000,"languages":["ko","en"],"maxSpeakers":5}`
-within 5 s, then binary frames of Int16 little-endian mono PCM at `sampleRate` (at most 64 KB each),
-`{"type":"ping","t":…}` at least every 45 s, and `{"type":"bye"}` to finish.
+Client → server: `{"type":"hello","token":"…","sampleRate":16000,"languages":["ko","en"],"maxSpeakers":5,"terms":["Yebin","예빈"]}`
+within 5 s, then binary frames of Int16 little-endian mono PCM at `sampleRate` (8000–192000; the PWA
+sends 16000; at most 64 KB each), `{"type":"ping","t":…}` at least every 45 s, and `{"type":"bye"}` to
+finish. Voice memory adds `{"type":"remember","speaker":"2","name":"Baba"}`,
+`{"type":"rename","speaker":"v3","name":"Baba"}` and `{"type":"forget","speaker":"v3"}`.
 
-Server → client: `ready` (with the process's `session`), `segment`, `drop`, `pong`,
-and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close. Details as in the design
-(§7), plus these clarifications:
+Server → client: `ready` (with the process's `session`; `recording: true` under `--record`; `voices`, the
+remembered voices as `{id, name}`, when voice memory is on), `segment` (with `name` for a remembered
+voice), `drop`, `pong`, `speakers` (`{"merge":{"2":"v3"}}`: a label now goes by another), `voices` (the
+new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, `replaced`,
+`bad_request`, `internal`) followed by a close. Details as in the design (§7), plus these clarifications:
 
 - **Guest and owner languages.** `languages` carries the family's language and the owner's. The family's
   language is the first entry (the PWA sends it first); every other entry is an owner language. Only
@@ -107,6 +111,14 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
   skipped; it does not end the connection.
 - `bye` closes the open utterance and sends its final before the socket closes.
 - A failed hello (wrong token, bad fields, binary first) never replaces the connected client.
+- **Terms** are the PWA's word list (Settings → Words and names). Entries that are not strings of 1–60
+  characters without control characters are dropped and logged; at most 50 are kept. Older PWAs send
+  none.
+- **Voice memory messages** run in order with finals. A bad `speaker` or `name` (1–24 characters) is
+  logged and ignored, never a `bad_request`. `remember` needs at least 10 s of the speaker's speech or
+  5 exemplars (`too_short`); at most 20 voices are kept (`full`). Remembering a label that sounds like
+  an already remembered voice folds it into that voice. A forgotten voice keeps a new session label
+  for the rest of the session.
 
 ## Pipeline (design §8)
 
@@ -116,34 +128,47 @@ and `error` (`auth`, `replaced`, `bad_request`, `internal`) followed by a close.
 3. Utterances of 2 s or more go through sherpa-onnx offline diarization and are cut halfway between turns
    of different speakers (pieces under 0.5 s are not cut off).
 4. One GPU worker runs everything: finals before partials, a newer partial replaces a queued one.
-   Partials start at 1.5 s of speech, at most every max(1 s, 2 × the last partial's cost), never while a
-   final is queued and not after 150 ms of silence; a partial still in its encoder pass when a final
-   arrives skips its decode. A speculative final starts at 300 ms of silence and is emitted at the 0.6 s
-   cut if speech has not resumed. Split utterances are emitted piece by piece.
-5. Whisper large-v3-turbo with **one encoder pass** per piece: the encoder output is reused for the
-   restricted language detection (softmax over the allowed language tokens at the start-of-transcript
-   step) and for every decode (mlx-whisper skips its encoder when given `(1500, 1280)` features).
-   Temperatures 0.0, then 0.4 for a looping or unsure decode; no conditioning on earlier text. Both
-   candidate languages are decoded when the top probability is under 0.8 or the speech is under 1 s, and
-   the better average log-probability wins. `ko` needs 60 % Hangul letters; other languages must contain
-   none. After 3 confident utterances (≥ 0.9, ≥ 2 s) a speaker's language history is mixed in at 0.15.
-   Partials lock the language detected on the first partial.
+   Partials start at 1.0 s of speech, at most every max(0.6 s, 2 × the last partial's cost), never while a
+   final is queued and not after 150 ms of silence; a partial's speaker is matched once per utterance,
+   join only; a partial still in its encoder pass when a final arrives skips its decode. A speculative
+   final starts at 300 ms of silence and is emitted at the 0.6 s cut if speech has not resumed. Split utterances are emitted piece by piece.
+5. Whisper large-v3-turbo with **one encoder pass** per piece, on a **trimmed window**: the audio plus
+   1 s, at least 8 s (instead of Whisper's 30 s; mlx-whisper is pinned to 0.4.3 and patched to take the
+   shorter features). The encoder output is reused for the restricted language detection (softmax over
+   the allowed language tokens at the start-of-transcript step) and for every decode. A short window
+   makes Whisper repeat the sentence, so decodes are capped at 15 tokens per second of speech + 10, cut at
+   the first exact repeat and collapsed when looping; a final of 1 s or more still at the cap is redone on
+   the full 30 s window. Temperatures 0.0, then 0.4 for a looping or unsure decode; no conditioning on
+   earlier text. The hello's terms are Whisper's prompt for every decode, final and partial (whole
+   terms, under 100 tokens); because a prompt shifts the no-speech probability, that value is read from
+   a promptless start-of-transcript step. Both candidate languages are decoded when the top probability
+   is under 0.8 or the speech is under 1 s, and the better average log-probability wins. `ko` needs 60 %
+   Hangul letters or half its words Korean (Korean with English loanwords); other languages may hold
+   Hangul only for listed terms (plus up to two syllables of particle: 예빈아) beside a Latin word. After 3
+   confident utterances (≥ 0.9, ≥ 2 s) a speaker's language history is mixed in at 0.15. Partials lock
+   the language detected on the first partial.
 6. The hallucination guard drops: no-speech > 0.6 with log-probability < −1.0; a blocklisted phrase
    (시청, 구독, 좋아요, 자막, 영상, 뉴스…입니다, "thanks for watching", "subtitles by") when log-probability
    < −0.7 or speech < 1.5 s; more than 10 Hangul syllables or 5 Latin words per second of speech;
    repetition loops (a 1–4 token run repeated 3+ times, when collapsing removes over half the tokens);
-   and speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive).
-7. Speakers: CAM++ embeddings from 1 s of speech or more (shorter segments inherit the previous speaker
-   across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split cut;
-   otherwise `null`). Join at ≥ 0.55; a new speaker needs < 0.45, ≥ 2 s and fewer
-   than `maxSpeakers`; between 0.45 and 0.55, the best match without learning; under 0.45 when no new
-   speaker can be made, `null` (unknown), never the least unlike person. Learning needs a single-speaker piece
-   of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker, scored by the mean of the top 5. Speakers are
+   speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive);
+   and a line made only of listed terms with log-probability < −1.0 (the prompt leaking into noise),
+   which is never retried.
+7. Speakers: CAM++ embeddings from 1 s of speech or more. Lines of 0.5–1 s only join a known voice, at
+   ≥ 0.65; they never start or teach a speaker. Shorter or unmatched short lines inherit the previous
+   speaker across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split
+   cut; otherwise `null`. Join at ≥ 0.55 (≥ 0.65 for a remembered voice, so a new guest is not taken for
+   a remembered relative; remembered voices never learn); a new speaker needs < 0.45, ≥ 2 s (≥ 1 s when
+   `maxSpeakers` is 2) and fewer than `maxSpeakers` at the table; between 0.45 and 0.55, the best match
+   without learning; under 0.45 when no new speaker can be made, `null` (unknown), never the least unlike
+   person. Learning needs a single-speaker piece of ≥ 1.5 s winning by ≥ 0.1; 30 exemplars per speaker,
+   scored by the mean of the top 5. Speakers are
    never merged automatically: one mixed segment would join two people for the rest of the dinner (seen
    in a live run). If one person gets two labels, name both the same in the app. The owner is the cluster
    whose confident utterances are mostly in the owner's languages (`role`; the PWA routes by language).
 
-Clusters live as long as the server process (one dinner), so labels survive reconnects.
+Session clusters live as long as the server process (one dinner), so labels survive reconnects.
+Remembered voices also survive restarts (see [Voice memory](#voice-memory-opt-in-per-person)).
 
 ## Development
 
