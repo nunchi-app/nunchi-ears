@@ -48,7 +48,8 @@ nunchi-ears --record /Volumes/disk/dinner     # or to a directory you choose
 
 Each session gets two files named `YYYY-MM-DD_HHMMSS-<session>.wav` and `.jsonl`: the WAV is the raw
 16-bit mono audio the phone sent, and the JSONL is one line per caption event, each with `t`, the offset
-in seconds from the start. Files are created mode 0600 inside a directory mode 0700.
+in seconds from the start. Its first line is the session's settings from the phone: the languages, the
+number of people at the table and the word list. Files are created mode 0600 inside a directory mode 0700.
 
 While recording is on, the PWA shows a recording mark on both halves of the conversation. Nothing is
 uploaded: the audio and the log stay on this Mac. Delete the files (or the whole directory) to remove the
@@ -139,9 +140,9 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
    makes Whisper repeat the sentence, so decodes are capped at 15 tokens per second of speech + 10, cut at
    the first exact repeat and collapsed when looping; a final of 1 s or more still at the cap is redone on
    the full 30 s window. Temperatures 0.0, then 0.4 for a looping or unsure decode; no conditioning on
-   earlier text. The hello's terms are Whisper's prompt for every decode, final and partial (whole
-   terms, under 100 tokens); because a prompt shifts the no-speech probability, that value is read from
-   a promptless start-of-transcript step. Both candidate languages are decoded when the top probability
+   earlier text. Whisper gets no prompt: on a real conversation the hello's terms as a prompt turned
+   English lines into Korean or into the listed words, so the terms only widen the script check below.
+   Both candidate languages are decoded when the top probability
    is under 0.8 or the speech is under 1 s, and the better average log-probability wins. `ko` needs 60 %
    Hangul letters or half its words Korean (Korean with English loanwords); other languages may hold
    Hangul only for listed terms (plus up to two syllables of particle: 예빈아) beside a Latin word. After 3
@@ -149,11 +150,10 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
    the language detected on the first partial.
 6. The hallucination guard drops: no-speech > 0.6 with log-probability < −1.0; a blocklisted phrase
    (시청, 구독, 좋아요, 자막, 영상, 뉴스…입니다, "thanks for watching", "subtitles by") when log-probability
-   < −0.7 or speech < 1.5 s; more than 10 Hangul syllables or 5 Latin words per second of speech;
+   < −0.7 or speech < 1.5 s; more than 10 Hangul syllables or 6 Latin words per second of speech;
    repetition loops (a 1–4 token run repeated 3+ times, when collapsing removes over half the tokens);
-   speech under 1 s unless no-speech < 0.4 and it lasts at least 0.4 s (so 네 and 감사합니다 survive);
-   and a line made only of listed terms with log-probability < −1.0 (the prompt leaking into noise),
-   which is never retried.
+   and speech under 1 s unless no-speech < 0.4 and it either lasts at least 0.4 s or decodes with
+   log-probability ≥ −0.5 (so 네, 감사합니다 and a quick "Yes." survive).
 7. Speakers: CAM++ embeddings from 1 s of speech or more. Lines of 0.5–1 s only join a known voice, at
    ≥ 0.65; they never start or teach a speaker. Shorter or unmatched short lines inherit the previous
    speaker across a gap under 0.5 s, which in practice means after an 8 s cut, never across a turn-split

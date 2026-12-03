@@ -7,19 +7,18 @@ _HANGUL = re.compile(r"[ᄀ-ᇿ㄰-㆏가-힣]")
 _HANGUL_WORD = re.compile(r"[ᄀ-ᇿ㄰-㆏가-힣]+")
 _SYLLABLE = re.compile(r"[가-힣]")
 _LATIN_WORD = re.compile(r"[A-Za-zÀ-ɏ']+")
-_WORD = re.compile(r"[^\W\d_]+")
 _BLOCKLIST = ("시청", "구독", "좋아요", "자막", "영상", "thanksforwatching", "subtitlesby")
 _NEWS = re.compile("뉴스.*입니다")
 
 MIN_KO_HANGUL = 0.6
 MIN_KO_WORDS = 0.5  # share of words that are Korean, for Korean with English loanwords
-LEAK_LOGPROB = -1.0  # a line of listed words below this is the prompt leaking, not speech
 MAX_SYLLABLES_PER_S = 10
-MAX_WORDS_PER_S = 5
+MAX_WORDS_PER_S = 6  # measured: "but I can see it's a little bit slow" is 9 words in 1.22 s of VAD speech
 RATE_SLACK_S = 0.5  # VAD spans clip soft onsets and endings; short phrases get this much extra time
 SHORT_SPEECH_S = 1.0  # below this, a phrase must look like real speech
 SHORT_MIN_S = 0.4
 SHORT_MAX_NO_SPEECH = 0.4
+SHORT_SURE_LOGPROB = -0.5  # a short line decoded this confidently is speech (Yes., 바보네 바보), not noise
 
 
 def hangul_ratio(text: str) -> float:
@@ -63,19 +62,6 @@ def script_ok(text: str, language: str, terms: Sequence[str] = ()) -> bool:
     return bool(_LATIN_WORD.search(text)) and all(listed_hangul(word, terms) for word in hangul)
 
 
-def _word_listed(word: str, terms: Sequence[str]) -> bool:
-    lowered = word.lower()
-    return any(lowered == term.lower() for term in terms) or listed_hangul(word, terms)
-
-
-def leak(text: str, avg_logprob: float, terms: Sequence[str]) -> bool:
-    """A low-confidence line made only of listed words is the prompt leaking into silence."""
-    if not terms:
-        return False
-    words = _WORD.findall(text)
-    return bool(words) and all(_word_listed(word, terms) for word in words) and avg_logprob < LEAK_LOGPROB
-
-
 def collapse_loops(tokens: Sequence, max_run: int = 4, min_repeats: int = 3) -> list:
     """Replace every 1–4 token run repeated 3+ times in a row by one copy."""
     out = list(tokens)
@@ -109,9 +95,10 @@ def _silent(avg_logprob: float, no_speech_prob: float) -> bool:
     return no_speech_prob > 0.6 and avg_logprob < -1.0
 
 
-def _short_and_unsure(seconds: float, no_speech_prob: float) -> bool:
-    """Short phrases (네, 감사합니다) survive only with low no-speech and 0.4 s or more."""
-    return seconds < SHORT_SPEECH_S and not (no_speech_prob < SHORT_MAX_NO_SPEECH and seconds >= SHORT_MIN_S)
+def _short_and_unsure(seconds: float, no_speech_prob: float, avg_logprob: float) -> bool:
+    """Short phrases (네, 감사합니다) survive only with low no-speech and either 0.4 s or more or a confident decode."""
+    return seconds < SHORT_SPEECH_S and not (
+        no_speech_prob < SHORT_MAX_NO_SPEECH and (seconds >= SHORT_MIN_S or avg_logprob >= SHORT_SURE_LOGPROB))
 
 
 def _unsure_blocklisted(text: str, avg_logprob: float, seconds: float) -> bool:
@@ -123,15 +110,13 @@ def _looping(tokens: Sequence) -> bool:
 
 
 def hallucination(text: str, tokens: Sequence, speech_seconds: float,
-                  avg_logprob: float, no_speech_prob: float, terms: Sequence[str] = ()) -> str | None:
+                  avg_logprob: float, no_speech_prob: float) -> str | None:
     """Why a decode looks hallucinated, or None to keep it."""
     if not any(c.isalnum() for c in text):
         return "empty"
-    if leak(text, avg_logprob, terms):
-        return "listed"
     if _silent(avg_logprob, no_speech_prob):
         return "silence"
-    if _short_and_unsure(speech_seconds, no_speech_prob):
+    if _short_and_unsure(speech_seconds, no_speech_prob, avg_logprob):
         return "short"
     if _unsure_blocklisted(text, avg_logprob, speech_seconds):
         return "blocklist"

@@ -395,9 +395,11 @@ def test_recording_keeps_the_frames_and_the_segment_messages(tmp_path):
         assert recording.readframes(recording.getnframes()) == b"\x01\x00" * 480
 
     lines = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()]
-    assert [line["type"] for line in lines] == ["segment", "segment"]
-    assert [line["id"] for line in lines] == ["1", "99"]
-    assert [line["t"] for line in lines] == [0.01, 0.01]
+    assert lines[0] == {"t": 0.0, "type": "hello", "languages": ["ko", "en"], "max_speakers": 3,
+                        "terms": []}
+    assert [line["type"] for line in lines] == ["hello", "segment", "segment"]
+    assert [line["id"] for line in lines[1:]] == ["1", "99"]
+    assert [line["t"] for line in lines[1:]] == [0.01, 0.01]
 
 
 def test_without_record_dir_the_ready_has_no_recording_key_and_nothing_is_written(tmp_path):

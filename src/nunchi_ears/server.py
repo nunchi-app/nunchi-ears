@@ -88,6 +88,8 @@ class EarsServer:
         recorder = None
         if self._record_dir is not None:
             recorder = Recorder.open(self._record_dir, self.session, hello.sample_rate)
+            recorder.message({"type": "hello", "languages": list(hello.languages),
+                              "max_speakers": hello.max_speakers, "terms": list(hello.terms)})
             conn.recorder = recorder
         ready = {"type": "ready", "session": self.session}
         if recorder is not None:

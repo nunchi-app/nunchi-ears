@@ -10,7 +10,6 @@ from nunchi_ears.asr import (
     Hypothesis,
     WhisperASR,
     cut_repeat,
-    decode_with_fallback,
     token_cap,
     transcribe,
     transcribe_partial,
@@ -33,11 +32,8 @@ class FakeASR:
 
     def __init__(self, probs, script):
         self.probs, self.script = probs, script
-        self.encodes, self.decodes, self.prompts = [], [], []
+        self.encodes, self.decodes = [], []
         self.tokenizer = FakeTokenizer()
-
-    def prompt(self, terms):
-        return ", ".join(terms) or None
 
     def encode(self, audio, full=False):
         self.encodes.append(full)
@@ -47,10 +43,9 @@ class FakeASR:
         assert features == "features"
         return {lang: self.probs[lang] for lang in languages}
 
-    def decode(self, features, language, temperature, max_tokens=None, prompt=None):
+    def decode(self, features, language, temperature, max_tokens=None):
         assert features == "features"
         self.decodes.append((language, temperature, max_tokens))
-        self.prompts.append(prompt)
         return self.script.get((language, temperature)) or self.script[language]
 
 
@@ -368,24 +363,7 @@ def test_a_decode_that_loops_at_a_mid_word_cut_is_not_redone():
     assert hyp.tokens == ("말0", "말1", "가", "나", "다") and not hyp.capped and not retried
 
 
-class CharTokenizer:
-    """One token per character, so the prompt budget is easy to follow."""
-
-    def encode(self, text):
-        return list(range(len(text)))
-
-
-def test_prompt_joins_whole_pieces_under_the_budget_and_drops_the_rest():
-    asr = WhisperASR.__new__(WhisperASR)
-    asr.tokenizer = CharTokenizer()
-    first, second, third = "a" * 40, "b" * 40, "c" * 40  # 40 + 2 + 40 + 2 + 40 > 100
-
-    assert asr.prompt((first, second, third)) == f"{first}, {second}"
-    assert asr.prompt(()) is None
-    assert asr.prompt(("d" * 100,)) is None
-
-
-def test_decode_passes_the_prompt_and_replaces_no_speech(monkeypatch):
+def test_decode_sends_no_prompt_and_keeps_whisper_no_speech(monkeypatch):
     options = []
 
     def fake_decode(model, features, decoding_options):
@@ -396,30 +374,11 @@ def test_decode_passes_the_prompt_and_replaces_no_speech(monkeypatch):
     monkeypatch.setattr(asr_module, "decode", fake_decode)
     asr = WhisperASR.__new__(WhisperASR)
     asr.model = None
-    asr.no_speech = lambda features: 0.7
 
-    prompted = asr.decode("features", "en", 0.0, prompt="Yebin")
-    plain = asr.decode("features", "en", 0.0)
+    hyp = asr.decode("features", "en", 0.0)
 
-    assert [option.prompt for option in options] == ["Yebin", None]
-    assert (prompted.no_speech_prob, plain.no_speech_prob) == (0.7, 0.1)
-
-
-def test_a_leak_is_not_retried():
-    leak = Hypothesis("Yebin", ("Yebin",), "en", -1.4, 0.1, 2.6)
-    asr = FakeASR({"en": 0.95}, {"en": leak})
-
-    hyp = decode_with_fallback(asr, "features", "en", terms=("Yebin",), prompt="Yebin")
-
-    assert hyp == leak and asr.decodes == [("en", 0.0, None)] and asr.prompts == ["Yebin"]
-
-
-def test_transcribe_passes_the_prompt_and_terms_to_every_decode():
-    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
-
-    hyp, _, _ = transcribe(asr, "audio", 2.0, ("ko", "en"), terms=("Yebin", "냄새"))
-
-    assert hyp == KO and set(asr.prompts) == {"Yebin, 냄새"}
+    assert options[0].prompt is None
+    assert hyp.no_speech_prob == 0.1
 
 
 def test_a_partial_with_a_listed_hangul_word_is_kept():
@@ -429,4 +388,4 @@ def test_a_partial_with_a_listed_hangul_word_is_kept():
 
     hyp = transcribe_partial(asr, "audio", ("en",), locked="en", terms=("김치",))
 
-    assert hyp.text == text and asr.prompts == ["김치"]
+    assert hyp.text == text

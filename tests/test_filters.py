@@ -7,7 +7,6 @@ from nunchi_ears.filters import (
     hallucination,
     hangul_ratio,
     hangul_word_share,
-    leak,
     listed_hangul,
     script_ok,
 )
@@ -78,8 +77,8 @@ def test_hangul_word_share_counts_korean_words(text, share):
 GOOD = {"avg_logprob": -0.3, "no_speech_prob": 0.05}
 
 
-def guard(text, seconds, tokens=None, terms=(), **scores):
-    return hallucination(text, tokens or text.split(), seconds, **{**GOOD, **scores}, terms=terms)
+def guard(text, seconds, tokens=None, **scores):
+    return hallucination(text, tokens or text.split(), seconds, **{**GOOD, **scores})
 
 
 @pytest.mark.parametrize(
@@ -105,13 +104,20 @@ def guard(text, seconds, tokens=None, terms=(), **scores):
         # too many syllables or words per second of speech
         ("가나다라마바사아자차카타파하", 0.6, {}, "rate"),
         ("가나다라마바사아자차", 1.0, {}, None),
-        ("one two three four five six", 0.6, {}, "rate"),
+        ("one two three four five six seven", 0.6, {}, "rate"),
         ("one two three four five", 1.0, {}, None),
-        # short phrases survive only with low no-speech and at least 0.4 s
+        # short phrases survive only with low no-speech and either at least 0.4 s or a confident decode
         ("네", 0.5, {"no_speech_prob": 0.1}, None),
         ("감사합니다", 0.8, {"no_speech_prob": 0.3}, None),
         ("네", 0.5, {"no_speech_prob": 0.45}, "short"),
-        ("네", 0.3, {"no_speech_prob": 0.1}, "short"),
+        ("네", 0.3, {"no_speech_prob": 0.1, "avg_logprob": -0.7}, "short"),
+        ("네", 0.3, {"no_speech_prob": 0.1}, None),
+        ("Yes.", 0.26, {"avg_logprob": -0.46}, None),
+        ("네", 0.4, {"no_speech_prob": 0.1, "avg_logprob": -0.7}, None),  # 0.4 s is enough
+        ("네", 0.3, {"no_speech_prob": 0.1, "avg_logprob": -0.5}, None),  # -0.5 is confident enough
+        ("Rocky Nut", 0.26, {"avg_logprob": -2.03}, "short"),
+        ("네", 0.3, {"no_speech_prob": 0.5}, "short"),
+        ("시청해 주셔서 감사합니다", 0.3, {}, "blocklist"),
         ("네", 1.0, {"no_speech_prob": 0.45}, None),
         ("네", 0.5, {"no_speech_prob": 0.4}, "short"),
         ("네", 0.4, {"no_speech_prob": 0.1}, None),
@@ -133,7 +139,9 @@ def test_hallucination_guard(text, seconds, scores, reason):
         ("What kind of talking you want?", 1.0, None),
         ("준비하는 중", 0.45, None),
         ("".join(chr(0xAC00 + i * 37) for i in range(10)), 0.5, None),  # exactly at the limit
-        ("one two three four five", 0.5, None),  # exactly at the limit
+        ("one two three four five six", 0.5, None),  # exactly at the limit
+        ("one two three four five six seven", 0.5, "rate"),
+        ("but i can see it's a little bit slow", 1.22, None),
         ("".join(chr(0xAC00 + i * 37) for i in range(40)), 1.0, "rate"),
         ("alpha bravo charlie delta echo foxtrot golf hotel india juliet "
          "kilo lima mike november oscar papa quebec romeo sierra tango", 1.0, "rate"),
@@ -198,22 +206,3 @@ def test_script_ok_allows_only_listed_hangul_in_other_languages(text, lang, term
     assert script_ok(text, lang, terms) is ok
 
 
-@pytest.mark.parametrize(
-    "text, avg_logprob, terms, leaked",
-    [
-        ("김치", -0.04, ("김치",), False),  # measured real speech
-        ("김치", -1.40, ("김치",), True),  # measured prompt leak
-        ("Yebin", -1.40, ("Yebin",), True),
-        ("예빈아", -1.40, ("예빈",), True),
-        ("Yebin, 김치 is good", -1.40, ("Yebin", "김치"), False),  # a mixed line is never a leak
-        ("김치", -1.40, (), False),
-        ("", -1.40, ("김치",), False),
-    ],
-)
-def test_leak_needs_only_listed_words_and_a_low_logprob(text, avg_logprob, terms, leaked):
-    assert leak(text, avg_logprob, terms) is leaked
-
-
-def test_hallucination_reports_a_listed_prompt_leak():
-    assert guard("김치", 2.0, terms=("김치",), avg_logprob=-1.4) == "listed"
-    assert guard("김치", 2.0, terms=("김치",), avg_logprob=-0.04) is None
