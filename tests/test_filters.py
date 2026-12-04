@@ -4,6 +4,7 @@ import pytest
 
 from nunchi_ears.filters import (
     collapse_loops,
+    density,
     hallucination,
     hangul_ratio,
     hangul_word_share,
@@ -206,3 +207,58 @@ def test_script_ok_allows_only_listed_hangul_in_other_languages(text, lang, term
     assert script_ok(text, lang, terms) is ok
 
 
+def test_density_ignores_punctuation_and_apostrophes():
+    assert density("I'm the one that", 8.0) == pytest.approx(0.625)  # i, e, o+e, a
+
+
+def test_density_counts_hangul_syllables():
+    value = density("근데..", 2.62)
+    assert value == pytest.approx(2 / 2.62)
+    assert round(value, 2) == 0.76
+
+
+def test_repeated_runs_count_once():
+    sentence = "If you are the best person"
+    assert density((sentence + " ") * 3, 1.0) == density(sentence, 1.0)
+    assert density("no no no", 1.0) == density("no", 1.0)
+    assert density("Yes. yes, YES!", 1.0) == density("yes", 1.0)
+
+
+def test_repeated_runs_longer_than_the_limit_count_twice():
+    seven = "one two three four five six seven"
+    assert density(seven + " " + seven, 1.0) == pytest.approx(2 * density(seven, 1.0))
+
+
+@pytest.mark.parametrize(
+    "text, units",
+    [
+        ("Teşekkür ederim", 6),
+        ("ışık", 2),
+        ("Görüşürüz", 4),
+        ("ÇOK GÜZEL", 3),
+    ],
+)
+def test_density_counts_turkish_vowel_groups(text, units):
+    assert density(text, 1.0) == pytest.approx(units)
+
+
+@pytest.mark.parametrize(
+    "text, units",
+    [
+        ("3 kids in 2026", 4),
+        ("12 34", 2),
+        ("오늘 iPhone 샀어요", 8),
+    ],
+)
+def test_density_counts_digits_and_korean_with_english(text, units):
+    assert density(text, 1.0) == pytest.approx(units)
+
+
+@pytest.mark.parametrize("text", ["", "..."])
+def test_density_of_empty_text_is_zero(text):
+    assert density(text, 2.0) == 0.0
+
+
+def test_density_divides_by_seconds():
+    assert density("근데", 2.0) == pytest.approx(1.0)
+    assert density("근데", 4.0) == pytest.approx(0.5)
