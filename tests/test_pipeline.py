@@ -49,7 +49,7 @@ class FakeASR:
         self.calls = []
         self.tokenizer = FakeTokenizer()
 
-    def encode(self, audio, full=False):
+    def encode(self, audio, full=False, min_s=8.0):
         return voice_of(audio)
 
     def language_probs(self, voice, languages):

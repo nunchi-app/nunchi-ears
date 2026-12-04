@@ -28,15 +28,16 @@ class FakeTokenizer:
 
 
 class FakeASR:
-    """encode() records the window used; decode() answers from a script keyed by (language, temperature)."""
+    """encode() records the window size too; decode() answers from a script keyed by (language, temperature)."""
 
     def __init__(self, probs, script):
         self.probs, self.script = probs, script
-        self.encodes, self.decodes = [], []
+        self.encodes, self.decodes, self.windows = [], [], []
         self.tokenizer = FakeTokenizer()
 
-    def encode(self, audio, full=False):
+    def encode(self, audio, full=False, min_s=asr_module.MIN_CTX_S):
         self.encodes.append(full)
+        self.windows.append(min_s)
         return "features"
 
     def language_probs(self, features, languages):
@@ -389,3 +390,43 @@ def test_a_partial_with_a_listed_hangul_word_is_kept():
     hyp = transcribe_partial(asr, "audio", ("en",), locked="en", terms=("김치",))
 
     assert hyp.text == text
+
+
+def test_a_final_with_1_2_s_of_speech_is_encoded_on_the_16_s_window():
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    transcribe(asr, "audio", 1.2, ("ko", "en"))
+
+    assert asr.windows == [16.0]
+
+
+@pytest.mark.parametrize("speech_seconds", [1.5, 4.0])
+def test_a_final_with_1_5_s_or_more_of_speech_keeps_the_8_s_window(speech_seconds):
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    transcribe(asr, "audio", speech_seconds, ("ko", "en"))
+
+    assert asr.windows == [8.0]
+
+
+def test_a_capped_short_final_still_gets_the_full_window_retry():
+    asr = FakeASR({"ko": 0.95, "en": 0.05},
+                  {"ko": KO._replace(tokens=tuple(f"말{i}" for i in range(token_cap(1.2))))})
+
+    _, _, retried = transcribe(asr, "audio", 1.2, ("ko", "en"))
+
+    assert asr.windows[0] == 16.0
+    assert retried and asr.encodes == [False, True]
+
+
+def test_partials_keep_the_8_s_window():
+    asr = FakeASR({"ko": 0.95, "en": 0.05}, {"ko": KO})
+
+    transcribe_partial(asr, "audio", ("ko", "en"), locked=None)
+
+    assert asr.windows == [8.0]
+
+
+@pytest.mark.parametrize("seconds, frames", [(1.0, 1600), (20.0, 2100), (40.0, 3000)])
+def test_window_frames_with_a_16_s_minimum(seconds, frames):
+    assert window_frames(int(seconds * 16000), min_s=16.0) == frames
