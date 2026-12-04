@@ -170,9 +170,10 @@ def _min_window(speech_seconds: float) -> float:
     return SHORT_MIN_CTX_S if speech_seconds < SHORT_WINDOW_S else MIN_CTX_S
 
 
-def _trimmed(asr, audio, speech_seconds, languages, prior, terms):
-    """One trimmed encode (phase 0 window rule) and the capped final decode: (best, probability)."""
-    return _final(asr, asr.encode(audio, min_s=_min_window(speech_seconds)), speech_seconds, languages, prior,
+def _trimmed(asr, audio, speech_seconds, languages, prior, terms, min_s=None):
+    """One trimmed encode (phase 0 window rule unless min_s is given) and the capped final decode: (best, probability)."""
+    min_s = _min_window(speech_seconds) if min_s is None else min_s
+    return _final(asr, asr.encode(audio, min_s=min_s), speech_seconds, languages, prior,
                   token_cap(speech_seconds), terms)
 
 
@@ -220,7 +221,8 @@ def _pieces(speech_runs, firsts, duration) -> list[tuple[float, float, float]]:
 
 def _piece_transcript(trimmed, clip, speech_seconds) -> Transcript | None:
     """A piece decoded on its own trimmed window, never retried; None when the hallucination guard drops it."""
-    best, probability = trimmed(clip, speech_seconds)
+    # 8 s even for a short piece: each 16 s pass doubled the encoder time of a split line (#61: +4.6 s)
+    best, probability = trimmed(clip, speech_seconds, min_s=MIN_CTX_S)
     reason = "script" if best is None else hallucination(best.text, best.tokens, speech_seconds, best.avg_logprob,
                                                          best.no_speech_prob)
     if reason:

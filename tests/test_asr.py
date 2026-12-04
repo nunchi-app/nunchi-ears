@@ -716,7 +716,7 @@ def test_lines_without_runs_take_the_transcribe_path():
     assert first.encodes == second.encodes and first.decodes == second.decodes
 
 
-def test_a_piece_uses_its_own_window_cap_prior_and_terms():
+def test_a_piece_uses_the_8_s_window_and_its_own_cap_prior_and_terms():
     audio = np.zeros(8 * SR, np.float32)
     kimchi = hyp("Dinner was 김치", "en")
     lines = line_map(
@@ -730,7 +730,7 @@ def test_a_piece_uses_its_own_window_cap_prior_and_terms():
                              speech_runs=((0.25, 1.25), (3.0, 4.0)))
 
     assert pieces[0].speech_seconds == 1.0
-    assert (int(2.125 * SR), False, 16.0) in asr.encodes
+    assert (int(2.125 * SR), False, asr_module.MIN_CTX_S) in asr.encodes
     assert (int(2.125 * SR), "en", 0.0, token_cap(1.0)) in asr.decodes
     assert pieces[0].transcript.hypothesis.text == "Dinner was 김치"
 

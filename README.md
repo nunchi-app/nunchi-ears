@@ -153,7 +153,7 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
    is flagged when its first decode is empty, capped, unsure, or has under 2 spoken units (Hangul
    syllables, Latin vowel groups, digit groups) per second of speech. A flagged line is cut in the middle
    of its two longest VAD pauses of 0.15 s or more (pieces of at least 1 s of audio), each piece is decoded
-   on its own trimmed window in its own language and never retried, and each surviving piece becomes its
+   on its own trimmed window (8 s, even when short, to bound the cost) in its own language and never retried, and each surviving piece becomes its
    own final segment (the first keeps the line's id, all share its speaker); a line flagged only for too
    little text stays whole unless a piece changes language, and diarizer turn pieces are never cut.
 6. The hallucination guard drops: no-speech > 0.6 with log-probability < −1.0; a blocklisted phrase
