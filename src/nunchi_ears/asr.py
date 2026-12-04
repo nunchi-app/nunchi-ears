@@ -2,17 +2,18 @@
 
 import logging
 import math
+from functools import partial
 from typing import NamedTuple
 
 import mlx.core as mx
 import mlx_whisper.decoding as _decoding
 import numpy as np
-from mlx_whisper.audio import N_FRAMES, N_SAMPLES, log_mel_spectrogram, pad_or_trim
+from mlx_whisper.audio import N_FRAMES, N_SAMPLES, SAMPLE_RATE, log_mel_spectrogram, pad_or_trim
 from mlx_whisper.decoding import DecodingOptions, decode
 from mlx_whisper.load_models import load_model
 from mlx_whisper.tokenizer import get_tokenizer
 
-from .filters import collapse_loops, script_ok
+from .filters import collapse_loops, density, hallucination, script_ok
 from .models import whisper_path
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,11 @@ SHORT_MIN_CTX_S = 16.0  # on 8 s, short Korean lines lost their first syllable (
 TOKENS_PER_S = 15  # real fast Korean speech runs past 8 tokens per second
 TOKENS_BASE = 10
 RETRY_MIN_S = 1.0
+FLAG_MIN_S = 2.0  # lines with less speech are never flagged
+FLAG_DENSITY = 2.0  # spoken units per second of speech; real lines have a median of 5.1
+SPLIT_PAUSE_S = 0.15  # a pause between speech runs this long or longer can be cut
+SPLIT_MAX_CUTS = 2  # at most 3 pieces
+SPLIT_MIN_PIECE_S = 1.0  # a piece with less audio stays with its neighbour
 
 
 _original_features = _decoding.DecodingTask._get_audio_features
@@ -58,12 +64,21 @@ class Hypothesis(NamedTuple):
     no_speech_prob: float
     compression_ratio: float
     capped: bool = False
+    unsure: bool = False  # the temperature-0 decode was unsure, whether or not the 0.4 retry ran
 
 
 class Transcript(NamedTuple):
     hypothesis: Hypothesis | None
     probability: float
     retried: bool
+
+
+class LinePiece(NamedTuple):
+    transcript: Transcript
+    speech_seconds: float
+    offset: float  # seconds from audio[0]
+    flag: str | None = None  # why the line was flagged: "no_text", "capped", "unsure" or "density"; None if it was not
+    split: bool = False  # the piece comes from an accepted split
 
 
 class WhisperASR:
@@ -132,6 +147,7 @@ def decode_with_fallback(asr, features, language: str, max_tokens=None) -> Hypot
     unsure = hyp.compression_ratio > 2.4 or hyp.avg_logprob < -1.0
     if unsure and hyp.no_speech_prob <= 0.6:
         hyp = asr.decode(features, language, RETRY_TEMPERATURE, **cap)
+    hyp = hyp._replace(unsure=unsure)
     if max_tokens is not None:
         tokens = unloop(hyp.tokens)
         # A repeat cut cleanly is fine; only a decode still at the cap after the cut has looped.
@@ -150,19 +166,125 @@ def _score(hyp: Hypothesis, probs: dict) -> float:
     return hyp.avg_logprob + LANGUAGE_WEIGHT * math.log(max(probs[hyp.language], 1e-6))
 
 
+def _min_window(speech_seconds: float) -> float:
+    return SHORT_MIN_CTX_S if speech_seconds < SHORT_WINDOW_S else MIN_CTX_S
+
+
+def _trimmed(asr, audio, speech_seconds, languages, prior, terms):
+    """One trimmed encode (phase 0 window rule) and the capped final decode: (best, probability)."""
+    return _final(asr, asr.encode(audio, min_s=_min_window(speech_seconds)), speech_seconds, languages, prior,
+                  token_cap(speech_seconds), terms)
+
+
+def line_flag(hyp, speech_seconds: float) -> str | None:
+    """Why a first transcript looks broken, before any hallucination guard; None for a line under 2 s."""
+    if speech_seconds < FLAG_MIN_S:
+        return None
+    if hyp is None:
+        return "no_text"
+    if hyp.capped:
+        return "capped"
+    if hyp.unsure:
+        return "unsure"
+    if density(hyp.text, speech_seconds) < FLAG_DENSITY:
+        return "density"
+    return None
+
+
+def split_line(speech_runs, duration: float) -> list[tuple[float, float, float]]:
+    """(start, end, speech seconds) pieces cut in the middle of the 2 longest pauses of 0.15 s or more.
+
+    Cuts are made longest pause first; a cut that would leave a piece with under 1 s of audio is not made,
+    so a short piece stays with its neighbour. Fewer than 2 pieces: [].
+    """
+    pauses = sorted(((b[0] - a[1], i + 1) for i, (a, b) in enumerate(zip(speech_runs, speech_runs[1:]))
+                     if b[0] - a[1] >= SPLIT_PAUSE_S), reverse=True)[:SPLIT_MAX_CUTS]
+    firsts = [0]  # index of the first run of each piece
+    for _, first in pauses:
+        candidate = sorted(firsts + [first])
+        if min(end - start for start, end, _ in _pieces(speech_runs, candidate, duration)) >= SPLIT_MIN_PIECE_S:
+            firsts = candidate
+    return _pieces(speech_runs, firsts, duration) if len(firsts) > 1 else []
+
+
+def _pieces(speech_runs, firsts, duration) -> list[tuple[float, float, float]]:
+    """(start, end, speech seconds) of the pieces that start at these run indexes, cut in the middle of each pause.
+
+    Speech runs from the start of the first run of a piece to the end of its last, like Utterance.speech_seconds.
+    """
+    edges = [0.0] + [(speech_runs[i - 1][1] + speech_runs[i][0]) / 2 for i in firsts[1:]] + [duration]
+    lasts = [i - 1 for i in firsts[1:]] + [len(speech_runs) - 1]
+    return [(edges[k], edges[k + 1], speech_runs[last][1] - speech_runs[first][0])
+            for k, (first, last) in enumerate(zip(firsts, lasts))]
+
+
+def _piece_transcript(trimmed, clip, speech_seconds) -> Transcript | None:
+    """A piece decoded on its own trimmed window, never retried; None when the hallucination guard drops it."""
+    best, probability = trimmed(clip, speech_seconds)
+    reason = "script" if best is None else hallucination(best.text, best.tokens, speech_seconds, best.avg_logprob,
+                                                         best.no_speech_prob)
+    if reason:
+        log.debug("split piece dropped (%s): %r", reason, best and best.text)
+        return None
+    return Transcript(best._replace(text=best.text.strip()), probability, False)
+
+
+def _split(trimmed, audio, speech_runs, reason, abandon) -> list[LinePiece] | None:
+    """The pieces that survive the guard, in order; None when abandon() turns true before a piece."""
+    pieces = []
+    for start, end, seconds in split_line(speech_runs, len(audio) / SAMPLE_RATE):
+        if abandon():
+            return None
+        transcript = _piece_transcript(trimmed, audio[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], seconds)
+        if transcript is not None:
+            pieces.append(LinePiece(transcript, seconds, start, reason, True))
+    return pieces
+
+
+def _accepted(reason: str, first, pieces) -> bool:
+    """Any surviving piece will do, except for a line flagged for density alone: a piece must change language."""
+    if reason != "density":
+        return bool(pieces)
+    return any(piece.transcript.hypothesis.language != first.language for piece in pieces)
+
+
+def _retried(asr, audio, first: Transcript, speech_seconds, languages, prior, terms) -> Transcript:
+    """Today's path: a decode still at the cap with 1 s or more of speech is redone on the full window."""
+    # Loops are already collapsed (unloop); only a decode still at the cap is redone.
+    if first.hypothesis is None or speech_seconds < RETRY_MIN_S or not first.hypothesis.capped:
+        return first
+    log.info("trimmed decode hit the token cap (%.2f s of speech); redone with the full window", speech_seconds)
+    best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior, None, terms)
+    return Transcript(best, probability, True)
+
+
+def transcribe_line(asr, audio, speech_seconds: float, languages, prior: dict | None = None, terms=(),
+                    speech_runs=(), abandon=lambda: False) -> list[LinePiece]:
+    """A final line: trimmed decode, flag, split at its pauses, else the full-window retry (phase 1).
+
+    Only a line with speech runs and 2 s or more of speech is flagged; the flag is computed on the first
+    transcript before any guard. An accepted split returns its surviving pieces and is never retried; otherwise
+    one piece, the first transcript, is retried on the full window when capped.
+    """
+    trimmed = partial(_trimmed, asr, languages=languages, prior=prior, terms=terms)
+    first = Transcript(*trimmed(audio, speech_seconds), False)
+    reason = line_flag(first.hypothesis, speech_seconds) if speech_runs else None
+    if reason:
+        pieces = _split(trimmed, audio, speech_runs, reason, abandon)
+        if pieces is None:
+            return [LinePiece(first, speech_seconds, 0.0, reason)]
+        if _accepted(reason, first.hypothesis, pieces):
+            log.info("split x%d (%s), flagged %s", len(pieces),
+                     ", ".join(piece.transcript.hypothesis.language for piece in pieces), reason)
+            return pieces
+    transcript = _retried(asr, audio, first, speech_seconds, languages, prior, terms)
+    return [LinePiece(transcript, speech_seconds, 0.0, reason)]
+
+
 def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None = None,
                terms=()) -> Transcript:
     """Final decode within a token cap, redone on the full window if it looped."""
-    min_s = SHORT_MIN_CTX_S if speech_seconds < SHORT_WINDOW_S else MIN_CTX_S
-    best, probability = _final(asr, asr.encode(audio, min_s=min_s), speech_seconds, languages, prior,
-                               token_cap(speech_seconds), terms)
-    # Loops are already collapsed (unloop); only a decode still at the cap is redone.
-    if best is not None and speech_seconds >= RETRY_MIN_S and best.capped:
-        log.info("trimmed decode hit the token cap (%.2f s of speech); redone with the full window", speech_seconds)
-        best, probability = _final(asr, asr.encode(audio, full=True), speech_seconds, languages, prior,
-                                   None, terms)
-        return Transcript(best, probability, True)
-    return Transcript(best, probability, False)
+    return transcribe_line(asr, audio, speech_seconds, languages, prior, terms)[0].transcript
 
 
 def _final(asr, features, speech_seconds: float, languages, prior: dict | None, max_tokens, terms=()):
