@@ -135,7 +135,8 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
    final starts at 300 ms of silence and is emitted at the 0.6 s cut if speech has not resumed. Split utterances are emitted piece by piece.
 5. Whisper large-v3-turbo with **one encoder pass** per piece, on a **trimmed window**: the audio plus
    1 s, at least 8 s (instead of Whisper's 30 s; mlx-whisper is pinned to 0.4.3 and patched to take the
-   shorter features). The encoder output is reused for the restricted language detection (softmax over
+   shorter features). A final with under 1.5 s of speech gets at least 16 s: on 8 s, short Korean lines
+   lost their first syllable (서울 for 무서울); partials keep 8 s. The encoder output is reused for the restricted language detection (softmax over
    the allowed language tokens at the start-of-transcript step) and for every decode. A short window
    makes Whisper repeat the sentence, so decodes are capped at 15 tokens per second of speech + 10, cut at
    the first exact repeat and collapsed when looping; a final of 1 s or more still at the cap is redone on

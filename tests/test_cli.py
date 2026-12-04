@@ -275,8 +275,10 @@ def test_build_engine_announces_and_flushes_the_model_load(monkeypatch):
     monkeypatch.setattr("sys.stdout", out)
     monkeypatch.setattr(cli, "open_voices", lambda: None)
     monkeypatch.setattr("nunchi_ears.models.ensure_model", lambda name: name)
-    monkeypatch.setattr("nunchi_ears.asr.WhisperASR",
-                        lambda: SimpleNamespace(encode=lambda audio: 0, decode=lambda *args: None))
+    windows = []
+    fake_asr = SimpleNamespace(encode=lambda audio, min_s: windows.append((len(audio), min_s)) or 0,
+                               decode=lambda *args: None)
+    monkeypatch.setattr("nunchi_ears.asr.WhisperASR", lambda: fake_asr)
     monkeypatch.setattr("nunchi_ears.diarize.Diarizer", lambda *args: None)
     monkeypatch.setattr("nunchi_ears.speakers.CamppEmbedder", lambda model: None)
     monkeypatch.setattr("nunchi_ears.vad.SileroGate", lambda model: None)
@@ -286,6 +288,7 @@ def test_build_engine_announces_and_flushes_the_model_load(monkeypatch):
 
     assert "Loading models" in out.text
     assert out.flushes == 1
+    assert windows == [(16000, 8.0), (16000, 16.0)]
 
 
 def test_serve_flushes_the_banner(monkeypatch):

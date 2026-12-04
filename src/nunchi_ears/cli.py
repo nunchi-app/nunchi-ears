@@ -70,7 +70,7 @@ def open_voices() -> VoiceStore | None:
 
 def build_engine():
     """Load (and on first run download) every model, and warm up Whisper."""
-    from .asr import WhisperASR
+    from .asr import MIN_CTX_S, SHORT_MIN_CTX_S, WhisperASR
     from .diarize import Diarizer
     from .models import ensure_model
     from .pipeline import Engine
@@ -81,7 +81,9 @@ def build_engine():
     print("Loading models (the first run downloads about 1.7 GB) ...", flush=True)
     vad, speaker, segmentation = (ensure_model(name) for name in ("vad", "speaker", "segmentation"))
     asr = WhisperASR()
-    asr.decode(asr.encode(np.zeros(SR, np.float32)), "en", 0.0)  # compile the Metal kernels now
+    # Short lines are encoded on the 16 s window: compile its Metal kernels now, not on the first short line.
+    for min_s in (MIN_CTX_S, SHORT_MIN_CTX_S):
+        asr.decode(asr.encode(np.zeros(SR, np.float32), min_s=min_s), "en", 0.0)
     return Engine(asr, lambda: SileroGate(vad), CamppEmbedder(speaker), Diarizer(segmentation, speaker),
                   voices=voices)
 

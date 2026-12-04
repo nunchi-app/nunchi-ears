@@ -26,6 +26,8 @@ PRIOR_WEIGHT = 0.15
 LANGUAGE_WEIGHT = 0.5
 RETRY_TEMPERATURE = 0.4
 MIN_CTX_S = 8.0  # smallest encoder window, in seconds
+SHORT_WINDOW_S = 1.5  # a final with less speech than this is encoded on the longer window below
+SHORT_MIN_CTX_S = 16.0  # on 8 s, short Korean lines lost their first syllable (서울 for 무서울)
 TOKENS_PER_S = 15  # real fast Korean speech runs past 8 tokens per second
 TOKENS_BASE = 10
 RETRY_MIN_S = 1.0
@@ -42,9 +44,9 @@ def _features_as_given(self, mel):
 _decoding.DecodingTask._get_audio_features = _features_as_given
 
 
-def window_frames(samples: int) -> int:
-    """Mel frames (10 ms) of the trimmed encoder window: the audio plus 1 s, at least MIN_CTX_S, at most 30 s; even."""
-    frames = min(N_FRAMES, max(int((samples / 16000 + 1.0) * 100), int(MIN_CTX_S * 100)))
+def window_frames(samples: int, min_s: float = MIN_CTX_S) -> int:
+    """Mel frames (10 ms) of the trimmed encoder window: the audio plus 1 s, at least min_s, at most 30 s; even."""
+    frames = min(N_FRAMES, max(int((samples / 16000 + 1.0) * 100), int(min_s * 100)))
     return frames // 2 * 2
 
 
@@ -72,7 +74,7 @@ class WhisperASR:
         self.tokenizer = get_tokenizer(True, num_languages=self.model.num_languages)
         self._positions = self.model.encoder._positional_embedding
 
-    def encode(self, audio: np.ndarray, full: bool = False) -> mx.array:
+    def encode(self, audio: np.ndarray, full: bool = False, min_s: float = MIN_CTX_S) -> mx.array:
         if full:
             mel = log_mel_spectrogram(audio, n_mels=self.model.dims.n_mels, padding=N_SAMPLES)
             mel = pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16)
@@ -81,7 +83,7 @@ class WhisperASR:
             return features
         # Pad with silence before the log-mel, as the full window does: zero-filled mel frames are not silence.
         mel = log_mel_spectrogram(audio, n_mels=self.model.dims.n_mels, padding=N_SAMPLES)
-        frames = window_frames(len(audio))
+        frames = window_frames(len(audio), min_s)
         mel = pad_or_trim(mel, frames, axis=-2).astype(mx.float16)
         # The GPU worker is single-threaded, so swapping the embedding for one call is safe.
         self.model.encoder._positional_embedding = self._positions[: frames // 2]
@@ -151,7 +153,8 @@ def _score(hyp: Hypothesis, probs: dict) -> float:
 def transcribe(asr, audio, speech_seconds: float, languages, prior: dict | None = None,
                terms=()) -> Transcript:
     """Final decode within a token cap, redone on the full window if it looped."""
-    best, probability = _final(asr, asr.encode(audio), speech_seconds, languages, prior,
+    min_s = SHORT_MIN_CTX_S if speech_seconds < SHORT_WINDOW_S else MIN_CTX_S
+    best, probability = _final(asr, asr.encode(audio, min_s=min_s), speech_seconds, languages, prior,
                                token_cap(speech_seconds), terms)
     # Loops are already collapsed (unloop); only a decode still at the cap is redone.
     if best is not None and speech_seconds >= RETRY_MIN_S and best.capped:
