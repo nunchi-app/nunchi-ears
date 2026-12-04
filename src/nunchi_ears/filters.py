@@ -9,6 +9,8 @@ _SYLLABLE = re.compile(r"[가-힣]")
 _LATIN_WORD = re.compile(r"[A-Za-zÀ-ɏ']+")
 _BLOCKLIST = ("시청", "구독", "좋아요", "자막", "영상", "thanksforwatching", "subtitlesby")
 _NEWS = re.compile("뉴스.*입니다")
+_VOWEL_GROUP = re.compile("[aeiouyıöüâîû]+")
+_DIGITS = re.compile(r"\d+")
 
 MIN_KO_HANGUL = 0.6
 MIN_KO_WORDS = 0.5  # share of words that are Korean, for Korean with English loanwords
@@ -19,6 +21,7 @@ SHORT_SPEECH_S = 1.0  # below this, a phrase must look like real speech
 SHORT_MIN_S = 0.4
 SHORT_MAX_NO_SPEECH = 0.4
 SHORT_SURE_LOGPROB = -0.5  # a short line decoded this confidently is speech (Yes., 바보네 바보), not noise
+MAX_REPEAT_WORDS = 6  # density counts a run of up to this many words said again right after it once
 
 
 def hangul_ratio(text: str) -> float:
@@ -79,6 +82,19 @@ def collapse_loops(tokens: Sequence, max_run: int = 4, min_repeats: int = 3) -> 
                 i += 1
         out = result
     return out
+
+
+def _spoken_words(text: str) -> list[str]:
+    """Lowercased words without punctuation, a run of 1-6 words said again right after it kept once."""
+    words = ["".join(c for c in word.lower() if c.isalnum()) for word in text.split()]
+    return collapse_loops([word for word in words if word], max_run=MAX_REPEAT_WORDS, min_repeats=2)
+
+
+def density(text: str, seconds: float) -> float:
+    """Spoken units per second: Hangul syllables, Latin vowel groups and digit groups, each counting one."""
+    spoken = " ".join(_spoken_words(text))
+    units = len(_SYLLABLE.findall(spoken)) + len(_VOWEL_GROUP.findall(spoken)) + len(_DIGITS.findall(spoken))
+    return units / seconds
 
 
 def _blocklisted(text: str) -> bool:

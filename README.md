@@ -103,8 +103,8 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
   language is the first entry (the PWA sends it first); every other entry is an owner language. Only
   the owner cluster gets `role: "owner"`.
 - **Ids** are unique for the life of the server process (the `session`), not per connection. A long
-  utterance split at a speaker change keeps its live caption's id for the first part; later parts get new
-  ids, so ids are not always in increasing order.
+  utterance split at a speaker change, or a broken line split into language pieces, keeps its live
+  caption's id for the first part; later parts get new ids, so ids are not always in increasing order.
 - **Partials and finals** share an id. A final that is filtered out after a partial was shown sends
   `{"type":"drop","id":…}`.
 - **Close codes**: 1008 after `auth` or `bad_request`, 1011 after `internal`, 1000 after `replaced`,
@@ -149,6 +149,13 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
    Hangul only for listed terms (plus up to two syllables of particle: 예빈아) beside a Latin word. After 3
    confident utterances (≥ 0.9, ≥ 2 s) a speaker's language history is mixed in at 0.15. Partials lock
    the language detected on the first partial.
+   A line that switches language comes out broken in one language, so a final with 2 s of speech or more
+   is flagged when its first decode is empty, capped, unsure, or has under 2 spoken units (Hangul
+   syllables, Latin vowel groups, digit groups) per second of speech. A flagged line is cut in the middle
+   of its two longest VAD pauses of 0.15 s or more (pieces of at least 1 s of audio), each piece is decoded
+   on its own trimmed window (8 s, even when short, to bound the cost) in its own language and never retried, and each surviving piece becomes its
+   own final segment (the first keeps the line's id, all share its speaker); a line flagged only for too
+   little text stays whole unless a piece changes language, and diarizer turn pieces are never cut.
 6. The hallucination guard drops: no-speech > 0.6 with log-probability < −1.0; a blocklisted phrase
    (시청, 구독, 좋아요, 자막, 영상, 뉴스…입니다, "thanks for watching", "subtitles by") when log-probability
    < −0.7 or speech < 1.5 s; more than 10 Hangul syllables or 6 Latin words per second of speech;

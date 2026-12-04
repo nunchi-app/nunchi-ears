@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from nunchi_ears.models import model_path
-from nunchi_ears.vad import END_AFTER, MAX_SPEECH, MIN_SPEECH, PAD, SPECULATE_AFTER, SR, WINDOW, Segmenter, SileroGate
+from nunchi_ears.vad import END_AFTER, MAX_SPEECH, MIN_SPEECH, PAD, SPECULATE_AFTER, SR, WINDOW, Segmenter, SileroGate, Utterance
 
 W = WINDOW / SR  # 32 ms
 
@@ -172,6 +172,63 @@ def test_forced_cut_loses_no_speech_window():
     assert ended[0].forced
     total = ended[0].utterance.speech_seconds + ended[1].utterance.speech_seconds
     assert total == pytest.approx((MAX_SPEECH + 40) * W, abs=1e-9)
+
+
+def test_speech_runs_capture_each_run_with_offsets_from_audio_zero():
+    pattern = "." * 20 + "#" * 30 + "." * 6 + "#" * 20 + "." * 30
+    events, _ = segment(from_windows(pattern))
+
+    ended = [e for _, e in events if type(e).__name__ == "Ended"]
+    assert len(ended) == 1
+    runs = ended[0].utterance.speech_runs
+    # audio[0] is the first pre-roll window, so offsets include the pad.
+    expected = ((PAD * W, (PAD + 30) * W), ((PAD + 36) * W, (PAD + 56) * W))
+    assert len(runs) == len(expected)
+    for run, want in zip(runs, expected):
+        assert run[0] == pytest.approx(want[0], abs=1e-9)
+        assert run[1] == pytest.approx(want[1], abs=1e-9)
+
+
+def test_continuous_speech_is_a_single_run_spanning_the_speech():
+    events, _ = segment(from_windows("." * 10 + "#" * 40 + "." * 30))
+
+    utterance = [e for _, e in events if type(e).__name__ == "Ended"][0].utterance
+    assert len(utterance.speech_runs) == 1
+    start, end = utterance.speech_runs[0]
+    assert end - start == pytest.approx(utterance.speech_seconds, abs=1e-9)
+
+
+def test_forced_cut_resets_the_runs_for_the_next_utterance():
+    pattern = "." * 5 + "#" * 40 + "." * 6 + "#" * MAX_SPEECH + "." * 30
+    events, _ = segment(from_windows(pattern))
+
+    ended = [e for _, e in events if type(e).__name__ == "Ended"]
+    assert ended[0].forced
+    assert len(ended[0].utterance.speech_runs) == 2
+    second = ended[1].utterance
+    assert len(second.speech_runs) == 1
+    start, end = second.speech_runs[0]
+    assert start == 0.0
+    assert end <= len(second.audio) / SR  # nothing from before the cut leaked in
+
+
+def test_speculated_carries_a_snapshot_of_the_runs_seen_so_far():
+    pattern = "." * 5 + "#" * 30 + "." * SPECULATE_AFTER + "#" * 20 + "." * 30
+
+    events, _ = segment(from_windows(pattern))
+
+    assert kinds(events) == ["Started", "Speculated", "Resumed", "Speculated", "Ended"]
+    first_spec = events[1][1].utterance
+    ended = events[-1][1].utterance
+    assert len(first_spec.speech_runs) == 1
+    assert len(ended.speech_runs) == 2
+    assert len(first_spec.speech_runs) == 1  # a snapshot tuple, not a live list
+
+
+def test_utterance_built_without_speech_runs_has_no_runs():
+    utterance = Utterance(np.zeros(WINDOW, np.float32), 0.0, 0.0, 0.0)
+
+    assert utterance.speech_runs == ()
 
 
 def test_a_fresh_segmenter_is_idle_and_empty():

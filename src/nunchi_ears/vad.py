@@ -3,6 +3,7 @@
 import math
 from collections import deque
 from dataclasses import dataclass
+from itertools import groupby
 
 import numpy as np
 import sherpa_onnx
@@ -52,6 +53,7 @@ class Utterance:
     speech_seconds: float
     start_time: float  # stream time of audio[0], seconds
     end_time: float  # stream time of the end of speech
+    speech_runs: tuple[tuple[float, float], ...] = ()  # (start, end) in seconds from audio[0], pads included
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,7 @@ class Segmenter:
         self.uid = 0
         self.active = False
         self._windows: list[np.ndarray] = []
+        self._flags: list[bool] = []
         self._speech_start = self._speech_end = self._silence = 0
 
     @property
@@ -110,6 +113,7 @@ class Segmenter:
         if not self.active:
             return self._push_idle(window, is_speech)
         self._windows.append(window)
+        self._flags.append(is_speech)
         return self._on_speech() if is_speech else self._on_silence()
 
     def flush(self) -> list:
@@ -127,6 +131,7 @@ class Segmenter:
         self.uid += 1
         self.active = True
         self._windows = windows
+        self._flags = [i >= speech_start for i in range(len(windows))]
         self._speech_start = speech_start
         self._speech_end = len(windows)
         self._silence = self._onset = 0
@@ -156,8 +161,17 @@ class Segmenter:
         self._history.extend(self._windows)  # the deque keeps only the pre-roll's worth
         return [event]
 
+    def _runs(self) -> tuple:
+        runs = []
+        for is_speech, group in groupby(enumerate(self._flags[self._speech_start:self._speech_end],
+                                                 self._speech_start), key=lambda pair: pair[1]):
+            if is_speech:
+                indexes = [index for index, _ in group]
+                runs.append((indexes[0] * WINDOW / SR, (indexes[-1] + 1) * WINDOW / SR))
+        return tuple(runs)
+
     def _utterance(self) -> Utterance:
         stop = min(self._speech_end + PAD, len(self._windows))
         first = self._clock - len(self._windows)
         return Utterance(np.concatenate(self._windows[:stop]), self.speech_seconds,
-                         first * WINDOW / SR, (first + self._speech_end) * WINDOW / SR)
+                         first * WINDOW / SR, (first + self._speech_end) * WINDOW / SR, speech_runs=self._runs())

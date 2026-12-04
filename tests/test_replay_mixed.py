@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 from nunchi_ears import asr as asr_module
-from nunchi_ears.asr import Hypothesis, Transcript
-from nunchi_ears.vad import SR, Ended, Utterance, WINDOW
+from nunchi_ears.asr import Hypothesis, LinePiece, Transcript
+from nunchi_ears.vad import SR, Ended, Utterance
 
 _spec = importlib.util.spec_from_file_location(
     "replay_mixed", Path(__file__).parent.parent / "scripts" / "replay_mixed.py")
@@ -39,11 +39,13 @@ def install_replay_fakes(monkeypatch, captured, text="hi"):
     monkeypatch.setattr(module, "SileroGate", FakeGate)
     monkeypatch.setattr(module, "ensure_model", lambda name: "vad.onnx")
 
-    def fake_transcribe(whisper, audio, speech_seconds, languages, prior=None, terms=()):
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
         captured.append(asr_module.SHORT_MIN_CTX_S)
-        return Transcript(Hypothesis(text, (), "en", -0.1, 0.0, 1.0), 1.0, False)
+        transcript = Transcript(Hypothesis(text, (), "en", -0.1, 0.0, 1.0), 1.0, False)
+        return [LinePiece(transcript, speech_seconds, 0.0, None, False)]
 
-    monkeypatch.setattr(module, "transcribe", fake_transcribe)
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
 
 
 def test_parse_args_replay():
@@ -60,6 +62,12 @@ def test_parse_args_terms_default_empty():
     args = module.parse_args(["talk.wav", "--languages", "ko,en", "--out", "new.json"])
     assert args.terms == ()
     assert args.baseline is False
+    assert args.seed_offset == 0
+
+
+def test_parse_args_seed_offset():
+    args = module.parse_args(["talk.wav", "--languages", "ko,en", "--out", "new.json", "--seed-offset", "100"])
+    assert args.seed_offset == 100
 
 
 def test_parse_args_replay_needs_out():
@@ -76,7 +84,9 @@ def test_parse_args_compare_and_time_encoder_alone():
 def test_help_shows_usage_examples(capsys):
     with pytest.raises(SystemExit):
         module.parse_args(["--help"])
-    assert "--compare old.json new.json" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "--compare old.json new.json" in out
+    assert "--seed-offset 100" in out
 
 
 def test_read_wav(tmp_path):
@@ -118,11 +128,13 @@ def test_utterances_flush_ends_open_speech(monkeypatch):
 def test_replay_records(monkeypatch):
     seeds, calls = [], []
 
-    def fake_transcribe(whisper, audio, speech_seconds, languages, prior=None, terms=()):
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
         calls.append((audio, speech_seconds, languages, terms))
-        return Transcript(Hypothesis("hello", (1, 2), "en", -0.5, 0.1, 1.2), 0.9, False)
+        transcript = Transcript(Hypothesis("hello", (1, 2), "en", -0.5, 0.1, 1.2), 0.9, False)
+        return [LinePiece(transcript, speech_seconds, 0.0, None, False)]
 
-    monkeypatch.setattr(module, "transcribe", fake_transcribe)
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
     monkeypatch.setattr(module.mx.random, "seed", seeds.append)
     ticks = iter([10.0, 10.25, 20.0, 20.5])
     monkeypatch.setattr(module.time, "perf_counter", lambda: next(ticks))
@@ -136,7 +148,7 @@ def test_replay_records(monkeypatch):
     assert calls[0][1:] == (1.0, ("ko", "en"), ("term",))
     record = records[0]
     assert list(record) == ["n", "start", "end", "speech_seconds", "forced", "language", "text",
-                            "avg_logprob", "retried", "decode_seconds"]
+                            "avg_logprob", "retried", "decode_seconds", "flag", "split", "pieces"]
     assert record["n"] == 0
     assert record["start"] == 0.0
     assert record["end"] == 1.0
@@ -147,17 +159,105 @@ def test_replay_records(monkeypatch):
     assert record["avg_logprob"] == -0.5
     assert record["retried"] is False
     assert record["decode_seconds"] == 0.25
+    assert record["flag"] is None
+    assert record["split"] is False
+    assert record["pieces"] == [{"language": "en", "text": "hello", "speech_seconds": 1.0}]
     assert records[1]["decode_seconds"] == 0.5
 
 
+def test_replay_seed_offset(monkeypatch):
+    seeds = []
+
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
+        return [LinePiece(Transcript(None, 0.0, False), speech_seconds, 0.0)]
+
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
+    monkeypatch.setattr(module.mx.random, "seed", seeds.append)
+    audio = np.array([0.5, -0.5], np.float32)
+    ended = [Ended(1, Utterance(audio, 1.0, 0.0, 1.0)), Ended(2, Utterance(audio, 1.0, 1.0, 2.0))]
+
+    module.replay(object(), ended, ("ko",), (), seed_offset=100)
+
+    assert seeds == [100, 101]
+
+
+def test_replay_passes_speech_runs(monkeypatch):
+    seen = []
+
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
+        seen.append(speech_runs)
+        return [LinePiece(Transcript(None, 0.0, False), speech_seconds, 0.0)]
+
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
+    monkeypatch.setattr(module.mx.random, "seed", lambda seed: None)
+    monkeypatch.setattr(module.time, "perf_counter", lambda: 0.0)
+    audio = np.array([0.5, -0.5], np.float32)
+    ended = [Ended(1, Utterance(audio, 1.0, 0.0, 1.0, speech_runs=((0.0, 1.0),)))]
+
+    module.replay(object(), ended, ("ko",), ())
+
+    assert seen == [((0.0, 1.0),)]
+
+
+def test_replay_split_line(monkeypatch):
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
+        first = Transcript(Hypothesis("Not bad, yeah", (), "en", -0.4, 0.0, 1.0), 0.9, False)
+        second = Transcript(Hypothesis("괜찮아 진짜", (), "ko", -0.3, 0.0, 1.0), 0.8, False)
+        return [LinePiece(first, 3.0, 0.0, "capped", True),
+                LinePiece(second, 4.0, 3.2, "capped", True)]
+
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
+    monkeypatch.setattr(module.mx.random, "seed", lambda seed: None)
+    monkeypatch.setattr(module.time, "perf_counter", lambda: 0.0)
+    audio = np.array([0.5, -0.5], np.float32)
+
+    records = module.replay(object(), [Ended(1, Utterance(audio, 7.0, 0.0, 7.0))], ("ko", "en"), ())
+
+    record = records[0]
+    assert record["text"] == "Not bad, yeah 괜찮아 진짜"
+    assert record["language"] == "en"
+    assert record["flag"] == "capped"
+    assert record["split"] is True
+    assert record["pieces"] == [{"language": "en", "text": "Not bad, yeah", "speech_seconds": 3.0},
+                                {"language": "ko", "text": "괜찮아 진짜", "speech_seconds": 4.0}]
+
+
+def test_replay_unflagged_line_single_piece(monkeypatch):
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
+        return [LinePiece(Transcript(Hypothesis("hello", (), "en", -0.2, 0.0, 1.0), 1.0, False),
+                          speech_seconds, 0.0)]
+
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
+    monkeypatch.setattr(module.mx.random, "seed", lambda seed: None)
+    monkeypatch.setattr(module.time, "perf_counter", lambda: 0.0)
+    audio = np.array([0.5, -0.5], np.float32)
+
+    records = module.replay(object(), [Ended(1, Utterance(audio, 1.0, 0.0, 1.0))], ("ko", "en"), ())
+
+    assert records[0]["flag"] is None
+    assert records[0]["split"] is False
+    assert records[0]["pieces"] == [{"language": "en", "text": "hello", "speech_seconds": 1.0}]
+
+
 def test_replay_none_hypothesis(monkeypatch):
-    monkeypatch.setattr(module, "transcribe", lambda *args, **kwargs: Transcript(None, 0.0, True))
+    def fake_transcribe_line(whisper, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+                             abandon=lambda: False):
+        return [LinePiece(Transcript(None, 0.0, True), speech_seconds, 0.0, "no_text")]
+
+    monkeypatch.setattr(module, "transcribe_line", fake_transcribe_line)
+    monkeypatch.setattr(module.mx.random, "seed", lambda seed: None)
+    monkeypatch.setattr(module.time, "perf_counter", lambda: 0.0)
     audio = np.array([0.5, -0.5], np.float32)
     records = module.replay(object(), [Ended(1, Utterance(audio, 1.0, 0.0, 1.0))], ("ko",), ())
     assert records[0]["language"] is None
     assert records[0]["text"] is None
     assert records[0]["avg_logprob"] is None
     assert records[0]["retried"] is True
+    assert records[0]["pieces"] == [{"language": None, "text": None, "speech_seconds": 1.0}]
 
 
 def make_records(texts, speech, decodes):
@@ -190,6 +290,43 @@ def test_compare_no_short_lines(tmp_path, capsys):
     module.compare(path, path)
     out = capsys.readouterr().out
     assert "no finals shorter than" in out
+
+
+def test_compare_prints_flags_and_dropped(tmp_path, capsys):
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text(json.dumps([
+        {"n": 0, "speech_seconds": 7.0, "decode_seconds": 0.1, "text": None,
+         "flag": "capped", "split": True,
+         "pieces": [{"language": "en", "text": "hi", "speech_seconds": 3.0},
+                    {"language": "ko", "text": "안녕", "speech_seconds": 4.0}]},
+        {"n": 1, "speech_seconds": 1.0, "decode_seconds": 0.1, "text": "ok",
+         "flag": None, "split": False,
+         "pieces": [{"language": "en", "text": "ok", "speech_seconds": 1.0}]},
+    ]), encoding="utf-8")
+    b.write_text(json.dumps([
+        {"n": 0, "speech_seconds": 7.0, "decode_seconds": 0.2, "text": "hi",
+         "flag": "density", "split": False, "pieces": []},
+    ]), encoding="utf-8")
+
+    module.compare(a, b)
+
+    out = capsys.readouterr().out
+    assert f"{a}: #0 flagged capped, split: [en] hi | [ko] 안녕" in out
+    assert f"{a}: 1 dropped lines" in out
+    assert f"{b}: #0 flagged density, not split: " in out
+    assert f"{b}: 0 dropped lines" in out
+
+
+def test_compare_phase0_file_has_no_flags(tmp_path, capsys):
+    path = tmp_path / "phase0.json"
+    path.write_text(json.dumps(make_records(["kept", None], [1.0, 2.0], [0.10, 0.20])), encoding="utf-8")
+
+    module.compare(path, path)
+
+    out = capsys.readouterr().out
+    assert "flagged" not in out
+    assert f"{path}: 1 dropped lines" in out
 
 
 def test_time_encoder(monkeypatch, capsys):
@@ -272,3 +409,22 @@ def test_main_time_encoder(monkeypatch):
     module.main(["--time-encoder"])
 
     assert seen == [whisper]
+
+
+def test_main_passes_seed_offset(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_replay(whisper, ended, languages, terms, seed_offset=0):
+        seen.append(seed_offset)
+        return []
+
+    monkeypatch.setattr(module, "WhisperASR", lambda: object())
+    monkeypatch.setattr(module, "read_wav", lambda path: np.zeros(1, np.float32))
+    monkeypatch.setattr(module, "utterances", lambda audio: [])
+    monkeypatch.setattr(module, "replay", fake_replay)
+    out = tmp_path / "new.json"
+
+    module.main(["talk.wav", "--languages", "ko,en", "--out", str(out), "--seed-offset", "100"])
+
+    assert seen == [100]
+    assert json.loads(out.read_text(encoding="utf-8")) == []

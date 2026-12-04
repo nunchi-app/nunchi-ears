@@ -81,6 +81,32 @@ class FakeDiarizer:
         return turns
 
 
+class SplitASR(FakeASR):
+    """Audio over 3.5 s on the trimmed window decodes to a capped run of tokens (a broken mixed line); shorter
+    audio and the full window decode by their tone, as FakeASR."""
+
+    def __init__(self):
+        super().__init__()
+        self.encoded = []
+        self.on_encode = lambda: None
+
+    def encode(self, audio, full=False, min_s=8.0):
+        self.encoded.append((len(audio), full))
+        self.on_encode()
+        return "line" if not full and len(audio) > 3.5 * SR else voice_of(audio)
+
+    def language_probs(self, features, languages):
+        if features == "line":
+            return {lang: p for lang, p in {"ko": 0.5, "en": 0.5}.items() if lang in languages}
+        return super().language_probs(features, languages)
+
+    def decode(self, features, language, temperature, max_tokens=None):
+        if features == "line":
+            tokens = tuple(f"w{i}" for i in range(max_tokens))
+            return Hypothesis(" ".join(tokens), tokens, language, -0.2, 0.01, 1.1)
+        return super().decode(features, language, temperature, max_tokens=max_tokens)
+
+
 class StepWorker:
     """Runs queued jobs when told to, finals first, like the GPU worker."""
 
@@ -422,6 +448,14 @@ def test_short_continuation_after_an_8_s_cut_keeps_the_speaker():
     engine, stream, messages = make()
 
     feed(stream, engine, np.concatenate([tone(8.7, 800), silence(1.0)]))
+
+    assert [m["speaker"] for m in finals(messages)] == ["1", "1"]
+
+
+def test_a_continuation_too_short_to_match_inherits_the_speaker_after_an_8_s_cut():
+    engine, stream, messages = make()
+
+    feed(stream, engine, np.concatenate([tone(8.3, 800), silence(1.0)]))  # 0.3 s after the cut: never embedded
 
     assert [m["speaker"] for m in finals(messages)] == ["1", "1"]
 
@@ -878,3 +912,106 @@ def test_forget_of_a_session_label_is_ignored_without_a_voices_list():
 def test_only_v_followed_by_digits_is_a_voice_id():
     assert _is_voice_id("v12") is True
     assert [_is_voice_id(label) for label in ("v", "x12", "v1a", "12", None)] == [False] * 5
+
+
+def mixed_line():
+    return np.concatenate([tone(2.5, 440), silence(0.4), tone(2.5, 200), silence(1.0)])
+
+
+def test_a_split_line_emits_one_final_segment_per_language_piece(caplog):
+    engine, stream, messages = make()
+    engine.asr = SplitASR()
+    caplog.set_level(logging.INFO, logger="nunchi_ears.pipeline")
+    caplog.set_level(logging.INFO, logger="nunchi_ears.asr")
+
+    feed(stream, engine, mixed_line(), run=False)
+    engine.worker.run_all()
+
+    got = finals(messages)
+    assert [(m["id"], m["language"], m["text"]) for m in got] == [
+        ("1", "en", VOICES[440][2]), ("2", "ko", VOICES[200][2])]
+    assert got[0]["speaker"] == got[1]["speaker"]
+    assert got[0]["role"] == got[1]["role"]
+    assert not [m for m in messages if m["type"] == "drop"]
+    assert engine.registry.votes_of(got[0]["speaker"]) == {"en": 1, "ko": 1}
+    final_lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("final ")]
+    assert [line.split(":")[0] for line in final_lines] == ["final 1", "final 2"]
+    split_lines = [r.getMessage() for r in caplog.records
+                   if r.name == "nunchi_ears.asr" and r.getMessage().startswith("split ")]
+    assert split_lines == ["split x2 (en, ko), flagged capped"]
+
+
+def test_turn_pieces_never_split_and_keep_the_utterance_runs(monkeypatch, caplog):
+    calls = []
+    real = pipeline_module.transcribe_line
+
+    def spy(asr, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+            abandon=lambda: False):
+        calls.append(speech_runs)
+        return real(asr, audio, speech_seconds, languages, prior, terms, speech_runs, abandon)
+
+    monkeypatch.setattr(pipeline_module, "transcribe_line", spy)
+    caplog.set_level(logging.INFO, logger="nunchi_ears.asr")
+
+    engine, stream, messages = make(diarizer=FakeDiarizer())
+    asr = SplitASR()
+    engine.asr = asr
+    feed(stream, engine, np.concatenate([tone(3.8, 440), silence(0.15), tone(3.8, 200), silence(1.0)]))
+
+    assert calls and all(runs == () for runs in calls)
+    assert [(m["language"], m["text"]) for m in finals(messages)] == [
+        ("en", VOICES[440][2]), ("ko", VOICES[200][2])]
+    assert any(full for _, full in asr.encoded)
+    assert not [r.getMessage() for r in caplog.records if r.getMessage().startswith("split ")]
+
+    calls.clear()
+    engine, stream, messages = make()
+    engine.asr = SplitASR()
+    feed(stream, engine, mixed_line())
+
+    assert any(runs for runs in calls)
+
+
+def test_cancelling_the_job_stops_the_split():
+    engine, stream, messages = make()
+    asr = SplitASR()
+    engine.asr = asr
+    audio = np.concatenate([tone16(2.5, 440), np.zeros(int(0.4 * SR), np.float32), tone16(2.5, 200)])
+    utterance = Utterance(audio, 5.4, 0.0, 5.4, speech_runs=((0.0, 2.5), (2.9, 5.4)))
+    state = pipeline_module._Utterance("1")
+    job = stream._submit_final(state, utterance)
+
+    def cancel_on_the_first_piece():
+        if len(asr.encoded) == 2:
+            job.cancel()
+
+    asr.on_encode = cancel_on_the_first_piece
+    engine.worker.run_all()
+    job.commit()
+
+    assert len(asr.encoded) == 2
+    assert messages == []
+
+
+def test_the_abandon_callback_follows_the_job_cancellation(monkeypatch):
+    abandon_seen = []
+    real = pipeline_module.transcribe_line
+
+    def spy(asr, audio, speech_seconds, languages, prior=None, terms=(), speech_runs=(),
+            abandon=lambda: False):
+        abandon_seen.append(abandon)
+        return real(asr, audio, speech_seconds, languages, prior, terms, speech_runs, abandon)
+
+    monkeypatch.setattr(pipeline_module, "transcribe_line", spy)
+    engine, stream, messages = make()
+    audio = np.concatenate([tone16(2.5, 440), np.zeros(int(0.4 * SR), np.float32), tone16(2.5, 200)])
+    utterance = Utterance(audio, 5.4, 0.0, 5.4, speech_runs=((0.0, 2.5), (2.9, 5.4)))
+    state = pipeline_module._Utterance("1")
+    job = stream._submit_final(state, utterance)
+    engine.worker.run_all()
+
+    [abandon] = abandon_seen
+    assert abandon() is False
+    job.cancel()
+
+    assert abandon() is True
