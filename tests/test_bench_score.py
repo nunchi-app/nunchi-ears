@@ -123,6 +123,13 @@ def test_a_live_recording_reads_as_a_run(tmp_path):
         ("en", "Not bad", 1, 5), ("ko", "무서워", 1, 5)]
 
 
+def test_a_voice_remembered_during_dinner_keeps_one_label():
+    records = [entry(0, 1, ("ko", "네"), speaker="2"), entry(2, 1, ("ko", "응"), speaker="1"),
+               {"type": "speakers", "merge": {"2": "v3"}}, entry(4, 1, ("ko", "음"), speaker="v3"),
+               {"type": "speakers", "merge": {"v3": "4"}}, {"type": "speakers", "merge": {"4": "v3"}}]
+    assert [line["speaker"] for line in score.lines_from_trace(records)] == ["v3", "1", "v3"]
+
+
 def test_a_recording_from_before_line_entries_says_so(tmp_path):
     path = tmp_path / "old.jsonl"
     path.write_text(json.dumps({"t": 1, "type": "segment", "text": "안녕"}))

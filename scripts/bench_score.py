@@ -66,9 +66,15 @@ def read_records(path) -> list[dict]:
 
 def lines_from_trace(records) -> list[dict]:
     """The lines nunchi-ears showed, from the `line` entries of a recording (`t` is when the line was sent)."""
-    return [{"start": r["start"], "end": r["end"], "speaker": r["speaker"], "language": piece["language"],
-             "text": piece["text"], "received": r.get("t")}
-            for r in records if r.get("type") == "line" for piece in r["pieces"] if piece["dropped"] is None]
+    lines: list[dict] = []
+    for r in records:
+        if r.get("type") == "line":
+            lines += [{"start": r["start"], "end": r["end"], "speaker": r["speaker"], "language": piece["language"],
+                       "text": piece["text"], "received": r.get("t")} for piece in r["pieces"] if piece["dropped"] is None]
+        elif r.get("type") == "speakers":  # a voice was remembered or forgotten: its earlier lines get the new label too
+            for line in lines:
+                line["speaker"] = r["merge"].get(line["speaker"], line["speaker"])
+    return lines
 
 
 def read_run(path) -> dict:
