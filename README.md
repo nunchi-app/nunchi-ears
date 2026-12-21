@@ -158,7 +158,7 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
 
 ## Two-phone relay (`/room`)
 
-For Nunchi's coming two-phone mode, where a guest reads and types on their own phone. The app does not use it yet.
+For Nunchi's two-phone mode, where a guest follows the conversation on their own phone (for now only by reading).
 The same port and tunnel serve a second path, `/room`, that passes messages between the owner's phone (the host)
 and up to 8 guest phones. It has nothing to do with listening, and Listen keeps its own connection.
 
