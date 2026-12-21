@@ -68,8 +68,8 @@ def open_voices() -> VoiceStore | None:
     return voices
 
 
-def build_engine():
-    """Load (and on first run download) every model, and warm up Whisper."""
+def build_engine(memory: bool = True):
+    """Load (and on first run download) every model, and warm up Whisper; `memory` opens the remembered voices."""
     from .asr import MIN_CTX_S, SHORT_MIN_CTX_S, WhisperASR
     from .diarize import Diarizer
     from .models import ensure_model
@@ -77,7 +77,7 @@ def build_engine():
     from .speakers import CamppEmbedder
     from .vad import SR, SileroGate
 
-    voices = open_voices()
+    voices = open_voices() if memory else None
     print("Loading models (the first run downloads about 1.7 GB) ...", flush=True)
     vad, speaker, segmentation = (ensure_model(name) for name in ("vad", "speaker", "segmentation"))
     asr = WhisperASR()

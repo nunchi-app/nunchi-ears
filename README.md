@@ -58,6 +58,38 @@ While recording is on, the PWA shows a recording mark on both halves of the conv
 uploaded: the audio and the log stay on this Mac. Delete the files (or the whole directory) to remove the
 recording. Recording a table means recording other people: ask everyone at the table before you start.
 
+### Review a recording and compare engines
+
+In a clone of this repository, `scripts/bench.py` reads those files. It runs on the Mac and sends nothing
+anywhere, except a cloud run you ask for. Recordings hold other people's voices: `soniox` and `deepgram` refuse
+to run without `--everyone-agreed`.
+
+```sh
+cd ~/nunchi-recordings
+alias bench="uv run --project ~/nunchi-ears python ~/nunchi-ears/scripts/bench.py"
+
+bench review 2026-12-24_*.jsonl          # flagged and dropped lines, delays; one file per connection of the phone
+
+bench run dinner.wav --engine ears --from 10:00 --to 15:00 --out ears.json
+bench labels ears.json --out labels.tsv  # then correct this table by ear
+SONIOX_API_KEY=... bench run dinner.wav --engine soniox --from 10:00 --to 15:00 --out soniox.json --everyone-agreed
+bench score labels.tsv dinner.jsonl ears.json soniox.json --show
+```
+
+- **`run`** plays the audio in real time, so it takes as long as the stretch you pick. Languages, word list and
+  table size come from the recording. `soniox` needs `SONIOX_API_KEY`, `deepgram` needs `DEEPGRAM_API_KEY`; both get
+  the options the phone would send, but not the scene text, which a recording does not hold. `ears` does not use
+  remembered voices; `--fast` runs it as fast as the Mac can, without delays.
+- **`labels`** writes the lines of a run as a tab-separated table. Fix `said` and `speaker`, add a row for speech the
+  engine missed, delete rows with no speech. Write `[? maybe this]` for words you are not sure of, and list the words
+  that matter under `must_have`, separated by commas. Label a whole stretch of talk, not single lines.
+- **`score`** prints one row per run: the mixed error rate (Hangul by syllable, other words whole), the `must_have`
+  words found, the share of speech under the right speaker, the wrong one or none, and the delay from the end of
+  speech to the finished line. `dinner.jsonl` is what the phone showed that evening. Each engine label counts as the
+  person it covers most, as if you had named it in the app.
+
+Any other engine can be scored too: write its lines in the format of a `run` file.
+
 ## Voice memory (opt-in, per person)
 
 Nothing is remembered unless the owner ticks it for a named person after asking them. Only voice
