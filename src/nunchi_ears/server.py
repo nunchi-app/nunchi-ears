@@ -45,6 +45,8 @@ class Connection:
             while (msg := await self._outbox.get()) is not None:
                 if self.recorder is not None and msg.get("type") not in ("ready", "pong"):
                     self.recorder.message(msg)
+                if msg.get("type") == "line":
+                    continue  # how a line was decoded: for the recording only
                 try:
                     await self.ws.send(json.dumps(msg, ensure_ascii=False))
                 except ConnectionClosed:
@@ -99,7 +101,7 @@ class EarsServer:
             ready["voices"] = voices
         conn.emit(ready)
         try:
-            conn.stream = self.pipeline.open(hello, conn.emit)
+            conn.stream = self.pipeline.open(hello, conn.emit, trace=recorder is not None)
             await self._receive(conn)
         except ConnectionClosed:
             pass

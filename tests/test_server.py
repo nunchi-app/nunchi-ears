@@ -18,8 +18,8 @@ HELLO = {"type": "hello", "token": TOKEN, "sampleRate": 48000, "languages": ["ko
 
 
 class FakeStream:
-    def __init__(self, hello, emit):
-        self.hello, self.emit = hello, emit
+    def __init__(self, hello, emit, trace):
+        self.hello, self.emit, self.trace = hello, emit, trace
         self.fed = []
         self.closed = False
 
@@ -33,6 +33,8 @@ class FakeStream:
     async def finish(self):
         self.emit({"type": "segment", "id": "99", "speaker": "1", "role": "other",
                    "language": "ko", "text": "끝", "final": True})
+        if self.trace:
+            self.emit({"type": "line", "id": "99", "flag": None})
 
     def close(self):
         self.closed = True
@@ -50,8 +52,8 @@ class FakePipeline:
     def control(self, kind, speaker, name, emit):
         self.controls.append((kind, speaker, name))
 
-    def open(self, hello, emit):
-        stream = FakeStream(hello, emit)
+    def open(self, hello, emit, trace=False):
+        stream = FakeStream(hello, emit, trace)
         self.streams.append(stream)
         return stream
 
@@ -397,9 +399,9 @@ def test_recording_keeps_the_frames_and_the_segment_messages(tmp_path):
     lines = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text().splitlines()]
     assert lines[0] == {"t": 0.0, "type": "hello", "languages": ["ko", "en"], "max_speakers": 3,
                         "terms": []}
-    assert [line["type"] for line in lines] == ["hello", "segment", "segment"]
-    assert [line["id"] for line in lines[1:]] == ["1", "99"]
-    assert [line["t"] for line in lines[1:]] == [0.01, 0.01]
+    assert [line["type"] for line in lines] == ["hello", "segment", "segment", "line"]
+    assert [line["id"] for line in lines[1:]] == ["1", "99", "99"]
+    assert [line["t"] for line in lines[1:]] == [0.01, 0.01, 0.01]
 
 
 def test_without_record_dir_the_ready_has_no_recording_key_and_nothing_is_written(tmp_path):
@@ -410,11 +412,12 @@ def test_without_record_dir_the_ready_has_no_recording_key_and_nothing_is_writte
             await recv_json(ws)
             await ws.send(json.dumps({"type": "bye"}))
             await recv_json(ws)
-        return ready
+        return ready, pipeline.streams[0].trace
 
-    ready = run(scenario, record_dir=None)
+    ready, trace = run(scenario, record_dir=None)
 
     assert "recording" not in ready
+    assert trace is False
     assert list(tmp_path.iterdir()) == []
 
 

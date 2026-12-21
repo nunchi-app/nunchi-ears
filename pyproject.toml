@@ -31,5 +31,6 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 addopts = "-m 'not slow'"
 markers = ["slow: end-to-end test with the real models (run with -m slow)"]

@@ -44,3 +44,4 @@ class GpuWorker:
                 job()
             except Exception:
                 log.exception("GPU job failed")
+            job = None  # while idle, do not keep the last job's audio alive

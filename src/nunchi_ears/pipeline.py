@@ -61,8 +61,9 @@ class Engine:
     def next_id(self) -> str:
         return str(next(self._ids))
 
-    def open(self, hello: Hello, emit) -> "AudioStream":
-        return AudioStream(self, hello, emit)
+    def open(self, hello: Hello, emit, trace: bool = False) -> "AudioStream":
+        """`trace` also emits a `line` message per decoded line, for the recording only (never for the phone)."""
+        return AudioStream(self, hello, emit, trace)
 
     def voice_listing(self) -> list[dict] | None:
         return None if self.voices is None else self.voices.listing()
@@ -239,11 +240,31 @@ class _Piece:
     speech_runs: tuple = ()  # VAD speech runs; only the whole utterance has them, turn pieces are never split
 
 
+def line_message(seg_id: str, piece: _Piece, speaker: str | None, parts, reasons, asr_seconds: float,
+                 waited: float) -> dict:
+    """How a line was decoded, for the recording: times are stream seconds, so they point into the WAV."""
+    return {"type": "line", "id": seg_id, "start": round(piece.start, 3), "end": round(piece.end, 3),
+            "speech_seconds": round(piece.speech_seconds, 3), "speaker": speaker,
+            "flag": parts[0].flag, "split": parts[0].split, "retried": parts[0].transcript.retried,
+            "asr_seconds": round(asr_seconds, 3), "waited_seconds": round(waited, 3),
+            "pieces": [_piece_record(part, reason) for part, reason in zip(parts, reasons)]}
+
+
+def _piece_record(part, reason: str | None) -> dict:
+    """A piece's text, and why it was dropped (`script`: no candidate language gave a valid text)."""
+    hyp = part.transcript.hypothesis
+    return {"language": hyp and hyp.language, "text": hyp and hyp.text,
+            "speech_seconds": round(part.speech_seconds, 3),
+            "probability": round(part.transcript.probability, 3),
+            "avg_logprob": hyp and round(hyp.avg_logprob, 3),
+            "no_speech_prob": hyp and round(hyp.no_speech_prob, 3), "dropped": reason}
+
+
 class AudioStream:
     """One client's audio. feed/finish/close run on the event loop; jobs on the worker."""
 
-    def __init__(self, engine: Engine, hello: Hello, emit):
-        self._engine, self._hello, self._emit = engine, hello, emit
+    def __init__(self, engine: Engine, hello: Hello, emit, trace: bool = False):
+        self._engine, self._hello, self._emit, self._trace = engine, hello, emit, trace
         self._resampler = soxr.ResampleStream(hello.sample_rate, SR, 1, dtype="float32")
         self._gate = engine.make_gate()
         self._segmenter = Segmenter()
@@ -355,13 +376,10 @@ class AudioStream:
         log.debug("final %s: waited %.2f s", state.seg_id, _now() - queued)
         for i, piece in enumerate(self._pieces(utterance)):
             seg_id = state.seg_id if i == 0 else self._engine.next_id()
-            segments = self._final_piece(seg_id, piece, after_turn=i > 0, queued=queued, abandon=abandon)
-            if segments:
-                yield segments
-            elif i == 0 and state.partial_shown:
-                yield [{"type": "drop", "id": seg_id}]
-            else:
-                yield []
+            messages, line = self._final_piece(seg_id, piece, after_turn=i > 0, queued=queued, abandon=abandon)
+            if not messages and i == 0 and state.partial_shown:
+                messages = [{"type": "drop", "id": seg_id}]
+            yield messages + [line] if self._trace else messages
 
     def _pieces(self, utterance: Utterance) -> list[_Piece]:
         audio = peak_normalise(utterance.audio)
@@ -376,7 +394,8 @@ class AudioStream:
         return [_Piece(audio[int(s * SR):int(e * SR)], speech, t0 + s, t0 + e) for s, e, speech in pieces]
 
     def _final_piece(self, seg_id: str, piece: _Piece, after_turn: bool, queued: float,
-                     abandon=lambda: False) -> list[dict]:
+                     abandon=lambda: False) -> tuple[list[dict], dict]:
+        """The final segments of a piece, and its `line` message."""
         registry = self._engine.registry
         speaker = self._engine.resolve_alias(self._speaker(piece, after_turn))
         prior = registry.prior(speaker, self._hello.languages)
@@ -386,20 +405,21 @@ class AudioStream:
                                terms=self._hello.terms, speech_runs=piece.speech_runs, abandon=abandon)
         asr_seconds = _now() - started
         log.debug("piece %s: %.2f s of speech, speaker %s", seg_id, piece.speech_seconds, speaker)
-        kept = [part for part in line if self._kept(seg_id, part)]
+        reasons = [self._drop_reason(seg_id, part) for part in line]
+        kept = [part for part, reason in zip(line, reasons) if reason is None]
         self._record_languages(speaker, kept)
         ids = [seg_id] + [self._engine.next_id() for _ in kept[1:]]
-        return [self._final_segment(part_id, part, speaker, piece.end, asr_seconds, waited)
-                for part_id, part in zip(ids, kept)]
+        segments = [self._final_segment(part_id, part, speaker, piece.end, asr_seconds, waited)
+                    for part_id, part in zip(ids, kept)]
+        return segments, line_message(seg_id, piece, speaker, line, reasons, asr_seconds, waited)
 
-    def _kept(self, seg_id: str, part) -> bool:
+    def _drop_reason(self, seg_id: str, part) -> str | None:
         hyp = part.transcript.hypothesis
         reason = "script" if hyp is None else hallucination(
             hyp.text, hyp.tokens, part.speech_seconds, hyp.avg_logprob, hyp.no_speech_prob)
         if reason:
             log.info("dropped segment %s (%s): %r", seg_id, reason, hyp and hyp.text)
-            return False
-        return True
+        return reason
 
     def _record_languages(self, speaker, parts):
         """Vote every surviving piece before any role is read, so a split shares one role."""
