@@ -1,4 +1,4 @@
-"""WebSocket server implementing nunchi-ears protocol v1 (design §7)."""
+"""WebSocket server implementing nunchi-ears protocol v1 (design §7); `/room` goes to the two-phone relay."""
 
 import asyncio
 import hmac
@@ -6,7 +6,9 @@ import json
 import logging
 import re
 import secrets
+from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -14,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from .auth import AuthThrottle
 from .protocol import MAX_FRAME_BYTES, Hello, ProtocolError, bad_request, parse_hello, parse_json
 from .recording import Recorder
+from .room import ROOM_PATH, Relay
 from .voices import clean_name
 
 log = logging.getLogger(__name__)
@@ -76,13 +79,19 @@ class EarsServer:
         self._ping_timeout = ping_timeout
         self._record_dir = record_dir
         self._current: Connection | None = None
+        self._relay = Relay(self._check_token, ping_timeout)
 
     def serve(self, host: str = HOST, port: int = PORT):
         return serve(self._handle, host, port, origins=self._origins,
                      max_size=MAX_FRAME_BYTES, ping_interval=None)
 
     async def _handle(self, ws):
-        hello = await self._handshake(ws)
+        if urlsplit(ws.request.path).path == ROOM_PATH:
+            peer = await self._handshake(ws, lambda raw: self._relay.admit(ws, raw))
+            if peer is not None:
+                await self._relay.serve(peer)
+            return
+        hello = await self._handshake(ws, self._admit)
         if hello is None:
             return
         conn = Connection(ws)
@@ -119,10 +128,11 @@ class EarsServer:
             replaced = ProtocolError("replaced", "listening moved to another device")
             asyncio.create_task(previous.end(replaced.to_message()))
 
-    async def _handshake(self, ws) -> Hello | None:
+    async def _handshake[T](self, ws, admit: Callable[[str | bytes], T]) -> T | None:
+        """The first frame as `admit` reads it; None when it was refused and the socket closed."""
         try:
             raw = await asyncio.wait_for(ws.recv(), self._hello_timeout)
-            return self._admit(raw)
+            return admit(raw)
         except TimeoutError:
             await self._reject(ws, bad_request("no hello within the time limit"))
         except ProtocolError as problem:
@@ -137,12 +147,15 @@ class EarsServer:
         data = parse_json(raw)
         if not data or data.get("type") != "hello":
             raise bad_request("expected hello")
+        self._check_token(data.get("token"))
+        return parse_hello(data)
+
+    def _check_token(self, token):
         if self._throttle.locked():
             raise ProtocolError("auth", "too many failed attempts; try again in a minute")
-        if not hmac.compare_digest(str(data.get("token", "")).encode(), self._token):
+        if not hmac.compare_digest(str(token).encode(), self._token):
             self._throttle.record_failure()
             raise ProtocolError("auth", "wrong token")
-        return parse_hello(data)
 
     @staticmethod
     async def _reject(ws, problem: ProtocolError):

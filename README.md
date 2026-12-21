@@ -156,6 +156,33 @@ new list, or `error`: `off`, `too_short`, `full`, `save`), and `error` (`auth`, 
   an already remembered voice folds it into that voice. A forgotten voice keeps a new session label
   for the rest of the session.
 
+## Two-phone relay (`/room`)
+
+For Nunchi's coming two-phone mode, where a guest reads and types on their own phone. The app does not use it yet.
+The same port and tunnel serve a second path, `/room`, that passes messages between the owner's phone (the host)
+and up to 8 guest phones. It has nothing to do with listening, and Listen keeps its own connection.
+
+**The relay cannot read the messages.** The phones seal them with a key that is in the QR code on the owner's phone
+and never reaches this server. Messages are not logged or stored, also not with `--record`.
+
+First frame, within 5 s; `room` is 22 base64url characters chosen by the host:
+
+- host: `{"type":"host","token":"…","room":"…"}` → `{"type":"room","guests":[1,2]}`
+- guest: `{"type":"guest","room":"…"}` → `{"type":"room","host":true}`
+
+Then:
+
+- **Binary frames** are sealed messages, at most 64 KB. The host puts one byte in front, a guest's number or 0 for
+  everyone; the relay removes it. A guest's message reaches the host with the guest's number in front.
+- **Text frames** are for the relay: `ping` → `pong` (some frame at least every 45 s), and `{"type":"end"}` from the
+  host. The host hears `{"type":"guest","id":1,"online":true}`, the guests hear `{"type":"host","online":false}`.
+- **Errors**, then a close: `auth`, `no_room`, `ended`, `full`, `replaced`, `bad_request`.
+
+There is one room at a time. The host can come back with the same `room` and the guests stay; a different `room` ends
+the old one, and an ended room never opens again while the server runs. A phone with more than 1 MB waiting is cut off
+and can join again. Only the host needs the token, and a wrong `room` never counts towards the login lock, so a
+forgotten guest page cannot lock the owner out.
+
 ## Pipeline (design §8)
 
 1. soxr resamples to 16 kHz; each utterance is peak-normalised to −3 dBFS.
