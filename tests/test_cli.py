@@ -80,7 +80,7 @@ class FakeEngine:
     def voice_listing(self):
         return None
 
-    def open(self, hello, emit):
+    def open(self, hello, emit, trace=False):
         return FakeStream()
 
 

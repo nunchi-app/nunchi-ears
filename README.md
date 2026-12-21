@@ -49,7 +49,10 @@ nunchi-ears --record /Volumes/disk/dinner     # or to a directory you choose
 Each session gets two files named `YYYY-MM-DD_HHMMSS-<session>.wav` and `.jsonl`: the WAV is the raw
 16-bit mono audio the phone sent, and the JSONL is one line per caption event, each with `t`, the offset
 in seconds from the start. Its first line is the session's settings from the phone: the languages, the
-number of people at the table and the word list. Files are created mode 0600 inside a directory mode 0700.
+number of people at the table and the word list. Every decoded line also gets a `line` entry, which is never
+sent to the phone: where it is in the audio, its speaker, the decode times, whether it was flagged as mixed
+and split, and each piece's text with the reason if it was dropped. Files are created mode 0600 inside a
+directory mode 0700.
 
 While recording is on, the PWA shows a recording mark on both halves of the conversation. Nothing is
 uploaded: the audio and the log stay on this Mac. Delete the files (or the whole directory) to remove the

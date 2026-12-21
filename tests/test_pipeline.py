@@ -145,12 +145,12 @@ def silence(seconds):
     return np.zeros(int(seconds * RATE))
 
 
-def make(diarizer=None, languages=("ko", "en"), max_speakers=5, voices=None, terms=()):
+def make(diarizer=None, languages=("ko", "en"), max_speakers=5, voices=None, terms=(), trace=False):
     worker = StepWorker()
     engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0], diarizer, worker,
                     voices=voices)
     messages = []
-    stream = engine.open(Hello(RATE, languages, max_speakers, terms), messages.append)
+    stream = engine.open(Hello(RATE, languages, max_speakers, terms), messages.append, trace=trace)
     return engine, stream, messages
 
 
@@ -1015,3 +1015,67 @@ def test_the_abandon_callback_follows_the_job_cancellation(monkeypatch):
     job.cancel()
 
     assert abandon() is True
+
+
+def lines(messages):
+    return [m for m in messages if m["type"] == "line"]
+
+
+def test_without_trace_no_line_message_is_sent():
+    engine, stream, messages = make()
+    feed(stream, engine, np.concatenate([tone(2, 200), silence(1)]))
+    assert finals(messages) and not lines(messages)
+
+
+def test_trace_follows_a_final_with_times_that_point_into_the_audio():
+    engine, stream, messages = make(trace=True)
+    feed(stream, engine, np.concatenate([silence(1), tone(2, 200), silence(1)]))
+
+    [final], [line] = finals(messages), lines(messages)
+    assert messages.index(line) == messages.index(final) + 1
+    assert line["id"] == final["id"] and line["speaker"] == final["speaker"]
+    assert line["start"] == pytest.approx(1.0, abs=0.1)
+    assert line["end"] == pytest.approx(3.0, abs=0.1)
+    assert line["speech_seconds"] == pytest.approx(2.0, abs=0.1)
+    assert (line["flag"], line["split"], line["retried"]) == (None, False, False)
+    assert line["asr_seconds"] >= 0 and line["waited_seconds"] >= 0
+    [piece] = line["pieces"]
+    assert (piece["language"], piece["text"], piece["dropped"]) == ("ko", VOICES[200][2], None)
+    assert (piece["avg_logprob"], piece["no_speech_prob"], piece["probability"]) == (-0.2, 0.01, 0.95)
+
+
+def test_trace_says_why_a_line_was_dropped():
+    engine, stream, messages = make(trace=True)
+    engine.asr.bad = True
+    feed(stream, engine, np.concatenate([tone(2, 200), silence(1)]))
+
+    assert not finals(messages)
+    [line] = lines(messages)
+    assert line["pieces"][0]["dropped"] == "blocklist"
+    assert line["pieces"][0]["text"] == "시청해 주셔서 감사합니다"
+
+
+def test_trace_of_a_line_with_no_valid_text_says_script():
+    engine, stream, messages = make(trace=True, languages=("en",))  # the tone decodes to Hangul: never valid English
+    feed(stream, engine, np.concatenate([tone(1.5, 200), silence(1)]))
+
+    [line] = lines(messages)
+    [piece] = line["pieces"]
+    assert (piece["dropped"], piece["text"], piece["language"], piece["avg_logprob"]) == ("script", None, None, None)
+
+
+def test_trace_of_a_split_line_lists_every_piece_and_the_flag():
+    engine, stream, messages = make(trace=True)
+    engine.asr = SplitASR()
+    feed(stream, engine, mixed_line(), run=False)
+    engine.worker.run_all()
+
+    [line] = lines(messages)
+    assert (line["flag"], line["split"]) == ("capped", True)
+    assert [piece["language"] for piece in line["pieces"]] == ["en", "ko"]
+
+
+def test_a_cancelled_speculative_final_leaves_no_trace():
+    engine, stream, messages = make(trace=True)
+    feed(stream, engine, np.concatenate([tone(1.5, 200), silence(0.45), tone(1.5, 200), silence(1)]))
+    assert len(finals(messages)) == len(lines(messages)) == 1
