@@ -338,13 +338,13 @@ def test_labels_then_score(dinner, monkeypatch, capsys):
     fake_ears(monkeypatch, [])
     bench.main(["run", "dinner.wav", "--engine", "ears", "--out", "ears.json"])
     bench.main(["labels", "ears.json", "--out", "labels.tsv"])
-    assert Path("labels.tsv").read_text() == "start\tend\tspeaker\tsaid\tmust_have\n0.5\t1.0\t1\t네\t\n"
+    assert Path("labels.tsv").read_text() == "start\tend\tspeaker\tsaid\tmust_have\tlanguage\n0.5\t1.0\t1\t네\t\tko\n"
     with pytest.raises(SystemExit, match="exists"):
         bench.main(["labels", "ears.json", "--out", "labels.tsv"])
     capsys.readouterr()
     bench.main(["score", "labels.tsv", "ears.json", "--show"])
     shown = capsys.readouterr().out
-    assert "ears  0.0 %" in shown and "0:00.5  said: 네" in shown
+    assert "ears" in shown and "0.0 %" in shown and "0:00.5  said: 네" in shown
 
 
 def test_score_needs_labelled_rows_and_distinct_names(dinner, monkeypatch):
@@ -368,3 +368,63 @@ def test_review_prints_the_held_out_check(dinner, capsys):
 def test_fast_is_for_ears_only():
     with pytest.raises(SystemExit):
         bench.parse_args(["run", "a.wav", "--engine", "deepgram", "--out", "x", "--fast"])
+
+
+
+# --- A1: score with metadata and review -----------------------------------
+
+def _new_run(lines, **over):
+    run = {"engine": "tinyasr", "wav": "clip.wav", "from": 0.0, "to": 10.0,
+           "languages": ["ko", "tr", "en"], "terms": ["Yebin"], "max_speakers": 2,
+           "problem": None, "clip_sha256": "a" * 64, "paced": True, "mode": "streaming",
+           "lines": lines}
+    run.update(over)
+    return run
+
+
+def test_score_with_review_and_matching_metadata(tmp_path, monkeypatch, capsys):
+    import hashlib
+    monkeypatch.chdir(tmp_path)
+    Path("labels.tsv").write_text("start\tend\tsaid\tlanguage\n1\t1.5\t네\tko\n", encoding="utf-8")
+    Path("tiny.json").write_text(json.dumps(_new_run([
+        {"start": 1, "end": 1.5, "speaker": "1", "language": "ko", "text": "네",
+         "received": 2.0, "first_partial": 1.1}]), ensure_ascii=False), encoding="utf-8")
+    label_sha = hashlib.sha256(Path("labels.tsv").read_bytes()).hexdigest()
+    run_sha = hashlib.sha256(Path("tiny.json").read_bytes()).hexdigest()
+    Path("review.tsv").write_text(
+        f"labels_sha256\trun_sha256\trow\tlines\tmeaning\n{label_sha}\t{run_sha}\t1\t1\tyes\n",
+        encoding="utf-8")
+    bench.main(["score", "labels.tsv", "tiny.json", "--review", "review.tsv"])
+    out = capsys.readouterr().out
+    assert "provisional" in out and "CER" in out and "p50" in out
+    assert "pass" not in out.lower()
+
+
+def test_score_rejects_stale_review_and_mismatched_runs(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.chdir(tmp_path)
+    Path("labels.tsv").write_text("start\tend\tsaid\tlanguage\n1\t1.5\t네\tko\n", encoding="utf-8")
+    Path("a.json").write_text(json.dumps(_new_run([
+        {"start": 1, "end": 1.5, "speaker": "1", "language": "ko", "text": "네", "received": 2.0}])))
+    Path("b.json").write_text(json.dumps(_new_run([
+        {"start": 1, "end": 1.5, "speaker": "1", "language": "ko", "text": "네", "received": 2.0}],
+        clip_sha256="b" * 64)))
+    with pytest.raises(SystemExit, match="mismatch"):
+        bench.main(["score", "labels.tsv", "a.json", "b.json"])
+    Path("b.json").write_bytes(Path("a.json").read_bytes())
+    label_sha = hashlib.sha256(Path("labels.tsv").read_bytes()).hexdigest()
+    Path("review.tsv").write_text(
+        f"labels_sha256\trun_sha256\trow\tlines\tmeaning\n{label_sha}\t{'0'*64}\t1\t1\tyes\n",
+        encoding="utf-8")
+    with pytest.raises(SystemExit, match="stale"):
+        bench.main(["score", "labels.tsv", "a.json", "--review", "review.tsv"])
+
+
+def test_score_legacy_run_is_readable_and_provisional(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("labels.tsv").write_text("start\tend\tsaid\n1\t1.5\t네\n", encoding="utf-8")
+    Path("old.json").write_text(json.dumps({"lines": [
+        {"start": 1, "end": 1.5, "speaker": "1", "language": "ko", "text": "네", "received": 2.0}]}))
+    bench.main(["score", "labels.tsv", "old.json"])
+    out = capsys.readouterr().out
+    assert "provisional" in out and "unavailable" in out and "pass" not in out.lower()

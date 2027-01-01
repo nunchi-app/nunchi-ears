@@ -59,6 +59,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     scores = commands.add_parser("score", help="compare runs against the labels")
     scores.add_argument("labels")
     scores.add_argument("runs", nargs="+", help="files from `run`, or the .jsonl of the live recording")
+    scores.add_argument("--review", help="private TSV of reviewed line ownership and meaning verdicts")
     scores.add_argument("--show", action="store_true", help="also print what was said and what each run heard")
 
     args = parser.parse_args(argv)
@@ -143,20 +144,33 @@ def labels(args):
     table = csv.writer(out, delimiter="\t", lineterminator="\n")
     table.writerow(score.LABEL_COLUMNS)
     lines = sorted(score.read_run(args.run)["lines"], key=lambda line: line["start"])
-    table.writerows((round(line["start"], 1), round(line["end"], 1), line["speaker"] or "", line["text"].strip(), "")
-                    for line in lines)
+    table.writerows((round(line["start"], 1), round(line["end"], 1), line["speaker"] or "", line["text"].strip(),
+                     "", (line.get("language") or "").strip()) for line in lines)
     write_new(args.out, out.getvalue())
     print(f"wrote {len(lines)} rows to {args.out}; correct them by ear before scoring")
+
+
+def score_paths(paths) -> dict:
+    found = {}
+    for path in paths:
+        name = Path(path).stem if Path(path).suffix != ".jsonl" else "live"
+        if name in found:
+            raise SystemExit("two runs have the same name; rename one file")
+        found[name] = path
+    return found
 
 
 def scores(args):
     said = score.read_labels(args.labels)
     if not said:
         raise SystemExit(f"{args.labels}: no labelled rows")
-    runs = {Path(path).stem if Path(path).suffix != ".jsonl" else "live": score.read_run(path) for path in args.runs}
-    if len(runs) < len(args.runs):
-        raise SystemExit("two runs have the same name; rename one file")
-    print(score.score_table(said, runs))
+    paths = score_paths(args.runs)
+    runs = {name: score.read_run(path) for name, path in paths.items()}
+    entries = score.read_review(args.review) if args.review else None
+    report = score.score_report(said, runs, entries, label_digest=score.file_sha256(args.labels),
+                                run_digests={name: score.file_sha256(path) for name, path in paths.items()},
+                                review_given=args.review is not None)
+    print(score.render_report(report))
     if args.show:
         print("\n" + score.side_by_side(said, runs))
 

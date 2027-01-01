@@ -1,15 +1,21 @@
 """scripts/bench_score.py: labels, mixed error rate, speakers, delays and the held-out review."""
 
 import json
+from pathlib import Path
 
 import pytest
 
+import bench
 import bench_score as score
 from bench_score import UNSURE, Label
 
 
-def line(start, end, text, speaker="1", language="ko", received=None):
-    return {"start": start, "end": end, "speaker": speaker, "language": language, "text": text, "received": received}
+def line(start, end, text, speaker="1", language="ko", received=None, first_partial=None, **extra):
+    out = {"start": start, "end": end, "speaker": speaker, "language": language, "text": text, "received": received}
+    if first_partial is not None:
+        out["first_partial"] = first_partial
+    out.update(extra)
+    return out
 
 
 @pytest.mark.parametrize("text,value", [("754.5", 754.5), ("12:34.5", 754.5), ("1:02:03", 3723.0), (" 7 ", 7.0)])
@@ -91,7 +97,9 @@ def test_read_labels_sorts_skips_empty_rows_and_splits_must_have(tmp_path):
     path = tmp_path / "labels.tsv"
     path.write_text("\ufeffstart\tend\tspeaker\tsaid\tmust_have\textra\n0:12\t13\tB\t둘\t둘, two \tx\n"
                     "15\t16\tB\t \t\t\n1.5\t2\t\thi\t\t\n", encoding="utf-8")
-    assert score.read_labels(path) == [Label(1.5, 2.0, "", "hi"), Label(12.0, 13.0, "B", "둘", ("둘", "two"))]
+    assert score.read_labels(path) == [
+        Label(1.5, 2.0, "", "hi", row=3, language=None),
+        Label(12.0, 13.0, "B", "둘", ("둘", "two"), row=1, language=None)]
 
 
 @pytest.mark.parametrize("text,said", [("start\tend\n1\t2\n", "no said column"),
@@ -168,3 +176,331 @@ def test_the_table_and_the_side_by_side_view():
     assert "soniox  0.0 %       1/1" in table
     assert "soniox: Yebin has 2 labels" in table and "soniox: stopped early (closed)" in table
     assert score.side_by_side(labels, runs) == "0:00.0  said: 무서워\n    ears: 서워\n    soniox: 무서 / 워"
+
+
+# --- A1: scoring, metadata, timing and review ------------------------------
+
+def new_run(lines, **over):
+    run = {"engine": "tinyasr", "wav": "clip.wav", "from": 0.0, "to": 30.0,
+           "languages": ["ko", "tr", "en"], "terms": ["Yebin"], "max_speakers": 2,
+           "problem": None, "clip_sha256": "a" * 64, "paced": True, "mode": "streaming",
+           "lines": lines}
+    run.update(over)
+    return run
+
+
+def write_case(tmp_path, tsv, runs, review_rows=None, review_given=None):
+    labels_path = tmp_path / "labels.tsv"
+    labels_path.write_text(tsv, encoding="utf-8")
+    paths = {}
+    for name, run in runs.items():
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+        paths[name] = path
+    entries = None
+    if review_rows is not None:
+        lines = ["labels_sha256\trun_sha256\trow\tlines\tmeaning"]
+        for name, row, assigned, meaning in review_rows:
+            lines.append("\t".join([score.file_sha256(labels_path), score.file_sha256(paths[name]),
+                                    str(row), assigned, meaning]))
+        review_path = tmp_path / "review.tsv"
+        review_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        entries = score.read_review(review_path)
+    labels = score.read_labels(labels_path)
+    report = score.score_report(
+        labels, {name: score.read_run(path) for name, path in paths.items()}, entries,
+        label_digest=score.file_sha256(labels_path),
+        run_digests={name: score.file_sha256(path) for name, path in paths.items()},
+        review_given=review_given if review_given is not None else review_rows is not None)
+    return report, paths, labels_path
+
+
+def test_predicted_language_column_and_metadata_are_optional(tmp_path):
+    lp = tmp_path / "old.tsv"
+    lp.write_text("start\tend\tsaid\n2\t3\t안녕\n1\t1.5\thi\n", encoding="utf-8")
+    assert score.read_labels(lp) == [
+        Label(1.0, 1.5, "", "hi", row=2), Label(2.0, 3.0, "", "안녕", row=1)]
+    lp.write_text("start\tend\tsaid\tlanguage\n1\t2\thi\tko, en\n", encoding="utf-8")
+    [label] = score.read_labels(lp)
+    assert label.language == "ko, en" and score.mixed_label(label)
+
+
+def test_labels_cli_writes_language_column(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("ears.json").write_text(json.dumps({"lines": [
+        {"start": 0.5, "end": 1.0, "speaker": "1", "language": "ko", "text": " 네\t", "received": None}]}))
+    bench.main(["labels", "ears.json", "--out", "labels.tsv"])
+    assert Path("labels.tsv").read_text() == "start\tend\tspeaker\tsaid\tmust_have\tlanguage\n0.5\t1.0\t1\t네\t\tko\n"
+
+
+@pytest.mark.parametrize("over,said", [
+    ({"clip_sha256": None}, "incomplete"), ({"clip_sha256": ""}, "incomplete"),
+    ({"from": None}, "incomplete"), ({"to": 0}, "incomplete"),
+    ({"languages": []}, "incomplete"), ({"languages": ["ko", "ko"]}, "incomplete"),
+    ({"terms": "notalist"}, "incomplete"), ({"paced": "yes"}, "incomplete"),
+    ({"problem": "closed"}, "incomplete"), ({"mode": "second_pass"}, "mode"),
+    ({"lines": "no"}, "incomplete"),
+])
+def test_incomplete_or_bad_new_runs_are_rejected(tmp_path, over, said):
+    run = {**new_run([line(0, 1, "네")]), **over}
+    with pytest.raises(SystemExit, match=said):
+        score.score_report([Label(0, 1, "A", "네", language="ko", row=1)], {"tiny": run},
+                           label_digest="L", run_digests={"tiny": "R"})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("clip_sha256", "b" * 64), ("from", 1.0), ("to", 31.0),
+    ("languages", ["en", "ko", "tr"]), ("terms", ["Other"]),
+    ("paced", False), ("mode", "streaming "),
+])
+def test_mismatched_run_pairs_are_rejected(tmp_path, field, value):
+    labels = [Label(0, 1, "A", "네", language="ko", row=1)]
+    runs = {"ears": new_run([line(0, 1, "네")]), "tiny": new_run([line(0, 1, "네")], **{field: value})}
+    with pytest.raises(SystemExit, match="mismatch"):
+        score.score_report(labels, runs, label_digest="L", run_digests={"ears": "E", "tiny": "T"})
+
+
+def test_mixed_legacy_and_new_runs_are_rejected_and_labels_must_use_run_languages():
+    labels = [Label(0, 1, "A", "네", language="ko", row=1)]
+    legacy = {"lines": [line(0, 1, "네")]}
+    with pytest.raises(SystemExit, match="mismatch"):
+        score.score_report(labels, {"ears": legacy, "tiny": new_run([line(0, 1, "네")])},
+                           label_digest="L", run_digests={"ears": "E", "tiny": "T"})
+    with pytest.raises(SystemExit, match="language"):
+        score.score_report([Label(0, 1, "A", "네", language="ja", row=1)],
+                           {"tiny": new_run([line(0, 1, "네")])}, label_digest="L", run_digests={"tiny": "T"})
+
+
+def test_legacy_runs_remain_readable_provisional_without_timing(tmp_path):
+    tsv = "start\tend\tsaid\n0\t1\t네\n"
+    run = {"lines": [line(0, 1, "네", received=2.0)]}
+    report, _, _ = write_case(tmp_path, tsv, {"ears": run})
+    result = report["runs"]["ears"]
+    assert result["legacy"] and report["status"] == "provisional"
+    assert result["timing"]["available"] is False
+    assert result["timing"]["final"]["p50"] is None
+    out = score.render_report(report)
+    assert "provisional" in out and "unavailable" in out
+    assert "pass" not in out.lower()
+
+
+def test_guest_first_split_misses_and_unresolved_language(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t2\t네\tko\n"
+           "3\t4\t네\tko\n"
+           "5\t6\tçay\ttr\n")
+    lines = [
+        line(0.9, 1.2, "네", language="ko", received=2.5, first_partial=1.1),
+        line(1.3, 2.1, "요", language="ko", received=2.5, first_partial=1.0),
+        line(4.8, 6.0, "çay", language="None", received=6.5, first_partial=5.0),
+    ]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    res = report["runs"]["tiny"]
+    ko = res["languages"]["ko"]
+    tr = res["languages"]["tr"]
+    assert ko["turns"] == 2 and ko["lang_ok"] == 1 and ko["miss"] == 1 and ko["right"] == 1
+    assert res["split_turns"] == 1
+    assert tr["turns"] == 1 and tr["lang_ok"] == 0 and tr["unresolved"] == 1
+    assert res["sides"]["guest"]["turns"] == 2
+    assert res["sides"]["owner"]["turns"] == 1
+
+
+def test_every_split_piece_must_match_reference_language(tmp_path):
+    tsv = "start\tend\tsaid\tlanguage\n1\t3\t무서워\tko\n"
+    lines = [line(1, 2, "무서", language="ko"), line(2, 3, "워", language="en")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    ko = report["runs"]["tiny"]["languages"]["ko"]
+    assert ko["lang_ok"] == 0 and ko["wrong"] == 1
+
+
+def test_manual_rescue_is_excluded_from_automatic_success_language_and_timing(tmp_path):
+    tsv = "start\tend\tsaid\tlanguage\n1\t1.5\t네\tko\n"
+    lines = [line(1, 1.5, "네", language="ko", received=2.5, first_partial=1.1, manual=True)]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)},
+                              review_rows=[("tiny", 1, "1", "yes")])
+    res = report["runs"]["tiny"]
+    ko = res["languages"]["ko"]
+    assert ko["manual"] == 1 and ko["lang_ok"] == 0 and ko["short_success"] == 0
+    assert res["timing"]["final"]["eligible"] == 0 and res["timing"]["final"]["manual"] == 1
+
+
+def test_short_answer_meaning_reversed_and_wrong_side_fail(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t1.5\t네\tko\n"
+           "3\t3.5\t네\tko\n"
+           "5\t5.5\t네\tko\n")
+    # row 1 right side, reversed meaning; row 2 meaning yes but wrong side; row 3 right and yes
+    lines = [line(1, 1.5, "아니요", language="ko"),
+             line(3, 3.5, "네", language="en"),
+             line(5, 5.5, "네", language="ko")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)},
+                              review_rows=[("tiny", 1, "1", "no"), ("tiny", 2, "2", "yes"),
+                                           ("tiny", 3, "3", "yes")])
+    ko = report["runs"]["tiny"]["languages"]["ko"]
+    assert ko["short_total"] == 3 and ko["short_success"] == 1
+    assert ko["lang_ok"] == 2 and ko["wrong"] == 1 and ko["meaning_no"] == 1
+    assert ko["wrong_share"] == pytest.approx(1 / 3)
+    assert ko["lang_acc"] == pytest.approx(2 / 3)
+
+
+def test_without_review_shorts_and_ambiguous_are_provisional_and_never_pass(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t1.5\t네\tko\n"
+           "2\t4\thello\tko\n")
+    lines = [line(1, 1.5, "네", language="ko"), line(2, 4, "hello", language="ko")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    res = report["runs"]["tiny"]
+    assert report["status"] == "provisional"
+    assert res["missing_review_rows"] == [1]
+    out = score.render_report(report)
+    assert "provisional" in out and "pass" not in out.lower()
+
+
+def test_ambiguous_tie_and_merge_require_review_and_cross_side_merge_cannot_credit_both(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t2\t네\tko\n"
+           "4\t5\tçay\ttr\n")
+    # one guest line and one owner line; merged line spans both sides
+    lines = [line(1, 5, "네 çay", language="ko")]
+    merged = new_run(lines)
+    report, paths, lp = write_case(tmp_path, tsv, {"tiny": merged})
+    res = report["runs"]["tiny"]
+    assert res["ambiguous_lines"] == 1 and res["merge_lines"] == 1
+    assert res["languages"]["ko"]["miss"] == 1 and res["languages"]["tr"]["miss"] == 1
+    assert report["status"] == "provisional"
+    # one review row may own the merged line; other side stays a miss
+    # duplicate ownership on both sides is rejected
+    with pytest.raises(SystemExit, match="ownership"):
+        write_case(tmp_path, tsv, {"tiny": merged}, review_rows=[
+            ("tiny", 1, "1", "yes"), ("tiny", 2, "1", "yes")])
+    # fresh case with a valid single-side review
+    sub = tmp_path / "single"
+    sub.mkdir()
+    report2, _, _ = write_case(sub, tsv, {"tiny": merged}, review_rows=[("tiny", 1, "1", "yes")])
+    ko, tr = report2["runs"]["tiny"]["languages"]["ko"], report2["runs"]["tiny"]["languages"]["tr"]
+    assert ko["lang_ok"] == 1 and tr["miss"] == 1 and report2["runs"]["tiny"]["languages"]["ko"]["miss"] == 0
+
+
+def test_ambiguous_tie_line_left_uncredited(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t2\t네\tko\n"
+           "2\t3\tçay\ttr\n")
+    lines = [line(1.5, 2.5, "네", language="ko")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    res = report["runs"]["tiny"]
+    assert res["tie_lines"] == 1 and res["languages"]["ko"]["miss"] == 1
+    assert res["languages"]["tr"]["miss"] == 1
+
+
+def test_mixed_and_overlapping_turns_are_counted_separately(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t3\tokay 네\tko,en\n"
+           "5\t6\t네\tko\n"
+           "5.5\t7\tçay\ttr\n")
+    lines = [line(1, 3, "okay 네", language="ko"),
+             line(5, 6, "네", language="ko"), line(5.5, 7, "çay", language="tr")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    res = report["runs"]["tiny"]
+    assert res["mixed_turns"] == 1 and res["overlapping_turns"] == 2 and res["overlapping_pairs"] == 1
+    assert res["languages"]["ko"]["turns"] == 0 and res["languages"]["tr"]["turns"] == 0
+
+
+def test_per_language_cer_wer_includes_deletions_and_manual_exclusion(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t2\t네\tko\n"
+           "3\t4\t안녕\tko\n"
+           "5\t6\tçay iç\ttr\n")
+    lines = [line(1, 2, "네", language="ko"), line(5, 6, "çay", language="tr"),
+             line(7, 8, "extra", language="tr")]  # row 2 ko missing => 2 deletions
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines, languages=["ko", "tr", "en"])})
+    res = report["runs"]["tiny"]
+    ko, tr = res["languages"]["ko"], res["languages"]["tr"]
+    assert ko["language"] == "ko" and ko["kind"] == "CER"
+    assert ko["tokens"] == 3 and ko["errors"] == 2 and ko["deletions"] == 2
+    assert tr["kind"] == "WER" and tr["tokens"] == 2 and tr["errors"] == 1  # deletion of iç
+    assert res["unmatched_outputs"] == 1
+
+
+def test_key_terms_false_insertions_and_stretch_mer_are_retained(tmp_path):
+    tsv = ("start\tend\tsaid\tmust_have\tlanguage\n"
+           "1\t2\t네 Yebin\tYebin\tko\n")
+    lines = [line(1, 2, "네 Yebin extra", language="ko")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    res = report["runs"]["tiny"]
+    assert res["stretch"]["mer"] > 0  # extra token is an insertion error
+    assert res["key_terms"]["found"] == 1 and res["key_terms"]["wanted"] == 1
+    assert res["key_terms"]["false_insertions"] == 1
+
+
+def test_timing_p50_p95_counts_first_partial_and_missing(tmp_path):
+    tsv = ("start\tend\tsaid\tlanguage\n"
+           "1\t2\ta\tko\n"
+           "3\t4\tb\tko\n"
+           "5\t6\tc\tko\n")
+    lines = [
+        line(1, 2, "a", language="ko", received=2.5, first_partial=1.2),
+        line(3, 4, "b", language="ko", received=5.0, first_partial=3.4),
+        line(5, 6, "c", language="ko", first_partial=5.5),  # no received -> final miss
+    ]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)})
+    timing = report["runs"]["tiny"]["timing"]
+    assert timing["available"] is True
+    assert timing["final"]["eligible"] == 2 and timing["final"]["miss"] == 1
+    assert timing["final"]["p50"] == pytest.approx(0.75)
+    assert timing["first"]["eligible"] == 3 and timing["first"]["miss"] == 0
+    assert timing["first"]["p50"] == pytest.approx(0.4)
+
+
+def test_unpaced_timing_is_unavailable_even_with_received_times(tmp_path):
+    tsv = "start\tend\tsaid\tlanguage\n1\t2\ta\tko\n"
+    lines = [line(1, 2, "a", language="ko", received=3.0, first_partial=1.1)]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines, paced=False)})
+    timing = report["runs"]["tiny"]["timing"]
+    assert timing["available"] is False and timing["final"]["p50"] is None
+    assert "unpaced" in timing["reason"]
+
+
+def test_review_validation_rejects_stale_duplicate_out_of_range_and_non_overlap(tmp_path):
+    tsv = "start\tend\tsaid\tlanguage\n1\t2\ta\tko\n2\t2.5\t \tko\n3\t4\tb\tko\n"
+    run = new_run([line(1, 4, "a b", language="ko"), line(5, 6, "x", language="ko"),
+                   line(2, 2.5, "z", language="ko")])
+    report, paths, lp = write_case(tmp_path, tsv, {"tiny": run})
+    labels_digest = score.file_sha256(lp)
+    run_digest = score.file_sha256(paths["tiny"])
+    header = "labels_sha256\trun_sha256\trow\tlines\tmeaning\n"
+
+    def entries(text):
+        p = tmp_path / "r.tsv"
+        p.write_text(header + text, encoding="utf-8")
+        return score.read_review(p)
+
+    bad_cases = [
+        ("stale", f"{'0'*64}\t{run_digest}\t1\t1\tyes\n"),
+        ("stale", f"{labels_digest}\t{'0'*64}\t1\t1\tyes\n"),
+        ("duplicate", f"{labels_digest}\t{run_digest}\t1\t1\tyes\n{labels_digest}\t{run_digest}\t1\t1\tyes\n"),
+        ("row", f"{labels_digest}\t{run_digest}\t2\t1\tyes\n"),
+        ("row", f"{labels_digest}\t{run_digest}\t9\t1\tyes\n"),
+        ("line", f"{labels_digest}\t{run_digest}\t1\t9\tyes\n"),
+        ("duplicate", f"{labels_digest}\t{run_digest}\t1\t1,1\tyes\n"),
+        ("meaning", f"{labels_digest}\t{run_digest}\t1\t1\tmaybe\n"),
+        ("ownership", f"{labels_digest}\t{run_digest}\t1\t1\tyes\n{labels_digest}\t{run_digest}\t3\t1\tyes\n"),
+        ("overlap", f"{labels_digest}\t{run_digest}\t1\t2\tyes\n"),
+        ("overlap", f"{labels_digest}\t{run_digest}\t1\t3\tyes\n"),
+    ]
+    labels = score.read_labels(lp)
+    for match, text in bad_cases:
+        with pytest.raises(SystemExit, match=match):
+            score.score_report(labels, {"tiny": score.read_run(paths["tiny"])}, entries(text),
+                               label_digest=labels_digest, run_digests={"tiny": run_digest}, review_given=True)
+
+
+def test_complete_review_still_provisional_when_sample_insufficient_and_no_pass_word(tmp_path):
+    tsv = "start\tend\tsaid\tlanguage\n1\t1.5\t네\tko\n"
+    lines = [line(1, 1.5, "네", language="ko")]
+    report, _, _ = write_case(tmp_path, tsv, {"tiny": new_run(lines)},
+                              review_rows=[("tiny", 1, "1", "yes")])
+    assert report["status"] == "provisional"
+    assert any("insufficient" in reason for reason in report["provisional_reasons"])
+    out = score.render_report(report)
+    assert "provisional" in out and "97" in out and "95" in out
+    assert "pass" not in out.lower()
