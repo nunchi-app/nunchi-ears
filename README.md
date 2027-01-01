@@ -80,13 +80,46 @@ bench score labels.tsv dinner.jsonl ears.json soniox.json --show
   table size come from the recording. `soniox` needs `SONIOX_API_KEY`, `deepgram` needs `DEEPGRAM_API_KEY`; both get
   the options the phone would send, but not the scene text, which a recording does not hold. `ears` does not use
   remembered voices; `--fast` runs it as fast as the Mac can, without delays.
-- **`labels`** writes the lines of a run as a tab-separated table. Fix `said` and `speaker`, add a row for speech the
-  engine missed, delete rows with no speech. Write `[? maybe this]` for words you are not sure of, and list the words
-  that matter under `must_have`, separated by commas. Label a whole stretch of talk, not single lines.
-- **`score`** prints one row per run: the mixed error rate (Hangul by syllable, other words whole), the `must_have`
-  words found, the share of speech under the right speaker, the wrong one or none, and the delay from the end of
-  speech to the finished line. `dinner.jsonl` is what the phone showed that evening. Each engine label counts as the
-  person it covers most, as if you had named it in the app.
+- **`labels`** writes the lines of a run as a tab-separated table: `start`, `end`, `speaker`, `said`, `must_have`
+  and the appended `language` column (guest language first when you score). Old five-column tables still read, with
+  language evidence unavailable. Fix `said` and `speaker`, add rows for speech the engine missed, delete rows with no
+  speech, and fill `language` (use `ko,en` or `mixed` for mixed turns). Write `[? maybe this]` for words you are not
+  sure of, and list the words that matter under `must_have`, separated by commas. Label a whole stretch of talk, not
+  single lines.
+- **`score`** keeps the stretch-level mixed error rate (Hangul by syllable, other words whole), `must_have` recall and
+  false insertions (extra heard words) plus unmatched outputs. For held-out runs it also reports per-turn language
+  accuracy, guest-versus-owner side routing, wrong-side share against the first run (the Whisper baseline), short
+  answers, per-language Korean CER and Turkish/English WER with deletions, misses, split/merged lines, mixed turns and
+  genuinely overlapping reference turns separately. Timing uses first partial minus labelled onset and final receipt
+  minus labelled end (p50/p95, eligible/miss/manual counts); unpaced or legacy runs have no timing. `dinner.jsonl` is
+  what the phone showed that evening. Each engine label counts as the person it covers most, as if you had named it in
+  the app.
+
+New `run` files carry flat metadata: `clip_sha256`, `from`, `to`, `languages` (order matters, guest first), `terms`,
+`paced` (bool) and `mode` (`streaming`), and each line may add `first_partial` and a manual-rescue flag. `score`
+rejects incomplete runs, stopped-early runs, mismatched metadata between runs (clip fingerprint, bounds, languages,
+terms, pacing or mode) and labels whose language is not in the run languages. Legacy run files stay readable but
+only provisional, with timing unavailable.
+
+**Reviewing a held-out score.** Short answers (under one second) and ambiguous overlaps (ties or one line spanning
+several turns) need a listener's review before the scores are conclusive. `score LABELS RUNS... --review FILE` reads
+a private tab-separated file keyed by the SHA-256 digests of the label and run files and the original label row
+number (data rows from 1, excluding the header even after sorting):
+
+```tsv
+labels_sha256	run_sha256	row	lines	meaning
+<sha256 of labels.tsv>	<sha256 of run file>	1	1,2	yes
+```
+
+`lines` lists the run's output lines (from 1 in file order) assigned to that reference row; an empty cell means a
+miss. `meaning` is the bilingual listener's yes/no verdict on whether the meaning survived on the intended side.
+Duplicates, stale digests, out-of-range rows or lines, a line owned by two rows (including a merged line claimed on
+both sides), non-overlapping assignments and invalid verdicts are rejected. A reversed meaning fails even when the
+language matches. Manual rescues are never counted as automatic success or timing. Without review, or when the sample
+is smaller than the proposed 100 turns and 30 short answers per language, scores remain provisional; even a complete
+sample only reports the proposed thresholds and never prints an automatic pass. The proposed thresholds (all
+unmeasured) are per-language language accuracy above 97 %, short-answer success above 95 %, wrong-side share no
+higher than the reference run, and no unexplained error increase.
 
 Any other engine can be scored too: write its lines in the format of a `run` file.
 
