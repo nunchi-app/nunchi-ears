@@ -428,3 +428,287 @@ def test_score_legacy_run_is_readable_and_provisional(tmp_path, monkeypatch, cap
     bench.main(["score", "labels.tsv", "old.json"])
     out = capsys.readouterr().out
     assert "provisional" in out and "unavailable" in out and "pass" not in out.lower()
+
+
+# --- A3: TinyASR engine integration and metadata ---------------------------
+
+class FakeTinySession:
+    def __init__(self, engine, language):
+        self.engine = engine
+        self.language = language
+        self.context = None
+        self.pushed = []
+        self.finished = False
+        self.closed = False
+
+    def set_context(self, title=None, description=None, caption=None, score=0.0):
+        assert not self.pushed, "context must precede audio"
+        self.context = title
+
+    def push(self, audio):
+        self.pushed.append(audio.copy())
+        self.engine.events_log.append(("push", self.language, len(audio)))
+        if self.engine.fail_on_push:
+            from nunchi_ears.tinyasr import TinyASRError
+            raise TinyASRError(self.engine.fail_on_push)
+        return self.engine.on_push(self.language, len(audio), len(self.pushed))
+
+    def finish(self):
+        self.finished = True
+        self.engine.events_log.append(("finish", self.language))
+        return self.engine.on_finish(self.language)
+
+    def close(self):
+        self.closed = True
+        self.engine.events_log.append(("close", self.language))
+
+
+class FakeTinyASR:
+    def __init__(self, languages=("ko", "tr", "en"), detect_seq=None, on_push=None, on_finish=None,
+                 fail_on_push=None):
+        self.languages = tuple(languages)
+        self.detect_seq = list(detect_seq or [])
+        self.detect_calls = []
+        self.sessions = []
+        self.events_log = []
+        self.closed = False
+        self.fail_on_push = fail_on_push
+        self.on_push = on_push or (lambda lang, n, count: [])
+        self.on_finish = on_finish or (lambda lang: [])
+        self.provenance = {"revision": "fake-rev", "models_revision": "fake-models", "api_version": 10}
+
+    def detect(self, audio, candidates):
+        from nunchi_ears.tinyasr import Detection
+        self.detect_calls.append((len(audio), tuple(candidates)))
+        if not self.detect_seq:
+            return Detection(candidates[0], 0.9)
+        item = self.detect_seq.pop(0)
+        return None if item is None else Detection(item[0], item[1])
+
+    def session(self, language):
+        session = FakeTinySession(self, language)
+        self.sessions.append(session)
+        return session
+
+    def close(self):
+        self.closed = True
+
+
+def test_run_ears_captures_first_partial_only_when_paced():
+    engine = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0])
+    clip = Clip((np.concatenate([tone(1.6, 200), silence(0.8)]) * 32767).astype("<i2").tobytes(), RATE, ("ko", "en"))
+    [paced_line], _ = asyncio.run(engines.run_ears(clip, paced=True, engine=engine))
+    assert paced_line["received"] is not None
+    assert "first_partial" in paced_line and 0.5 < paced_line["first_partial"] < paced_line["received"]
+
+    engine2 = Engine(FakeASR(), energy_gate, lambda audio: VOICES[voice_of(audio)][0])
+    [unpaced_line], _ = asyncio.run(engines.run_ears(clip, paced=False, engine=engine2))
+    assert unpaced_line["received"] is None
+    assert "first_partial" not in unpaced_line
+
+
+def test_run_tinyasr_single_language_bypasses_detect_and_sets_context():
+    from nunchi_ears.tinyasr import Commit, Partial, Word
+
+    def on_push(lang, n, count):
+        if count == 2:
+            return [Partial(open=(Word("안", 0.0, 0.1),), tail=(Word("녕", 0.1, 0.2, join=True),))]
+        return []
+
+    def on_finish(lang):
+        return [Commit(words=(Word("안", 0.0, 0.1), Word("녕", 0.1, 0.2, join=True)))]
+
+    fake = FakeTinyASR(languages=("ko",), on_push=on_push, on_finish=on_finish)
+    clip = Clip((np.concatenate([tone(0.8, 200), silence(0.8)]) * 32767).astype("<i2").tobytes(),
+                RATE, ("ko",), ("Yebin", "예빈"))
+    info = {}
+    lines, problem = asyncio.run(engines.run_tinyasr(clip, paced=True, engine=fake, make_gate=energy_gate,
+                                                     info=info))
+    assert problem is None
+    assert fake.detect_calls == []
+    assert len(fake.sessions) == 1
+    assert fake.sessions[0].context == "Yebin 예빈"
+    assert fake.sessions[0].closed and not fake.closed  # caller-owned fake stays open
+    assert info["provenance"]["revision"] == "fake-rev"
+    assert len(lines) == 1
+    assert (lines[0]["language"], lines[0]["text"], lines[0]["speaker"]) == ("ko", "안녕", None)
+    assert lines[0]["received"] is not None and lines[0]["first_partial"] is not None
+
+
+def test_run_tinyasr_switches_session_replays_and_resets_first_partial():
+    from nunchi_ears.tinyasr import Commit, Eou, Partial, Replace, Word
+
+    def on_push(lang, n, count):
+        if count == 1:
+            return [Commit(words=(Word("stale", 0.0, 0.1),)),
+                    Partial(open=(Word(f"{lang}-draft", 0.0, 0.2),), tail=())]
+        return [Partial(open=(Word(f"{lang}-draft", 0.0, 0.2),), tail=())]
+
+    def on_finish(lang):
+        return [Eou(at=1.0, p=0.9), Replace(words=(Word("Hello", 0.0, 0.3),)),
+                Commit(words=(Word("world", 0.3, 0.6),))]
+
+    # Checkpoints at 0.4, 1.0, 2.0, 5.0 and end: switch ko -> en at 1.0 s.
+    fake = FakeTinyASR(detect_seq=[("ko", 0.7), ("en", 0.9), ("en", 0.95)], on_push=on_push, on_finish=on_finish)
+    clip = Clip((np.concatenate([tone(1.2, 200), silence(0.8)]) * 32767).astype("<i2").tobytes(),
+                RATE, ("ko", "tr", "en"))
+    lines, problem = asyncio.run(engines.run_tinyasr(clip, paced=False, engine=fake, make_gate=energy_gate))
+    assert problem is None
+    assert [s.language for s in fake.sessions] == ["ko", "en"]
+    assert all(s.closed for s in fake.sessions)
+    # The replayed session received the full buffered audio up to the switch point plus subsequent samples.
+    assert sum(len(chunk) for chunk in fake.sessions[1].pushed) >= int(1.2 * SR)
+    assert len(lines) == 1
+    assert (lines[0]["language"], lines[0]["text"], lines[0]["received"]) == ("en", "Hello world", None)
+    assert "first_partial" not in lines[0]
+
+
+def test_run_tinyasr_resets_first_partial_on_paced_switch():
+    from nunchi_ears.tinyasr import Commit, Partial, Word
+    marks = []
+
+    def on_push(lang, n, count):
+        marks.append(lang)
+        return [Partial(open=(Word(f"{lang}1", 0.0, 0.1),), tail=())]
+
+    def on_finish(lang):
+        return [Commit(words=(Word("Yes", 0.0, 0.2),))]
+
+    fake = FakeTinyASR(detect_seq=[("ko", 0.6), ("en", 0.9), ("en", 0.95)], on_push=on_push, on_finish=on_finish)
+    clip = Clip((np.concatenate([tone(1.2, 200), silence(0.8)]) * 32767).astype("<i2").tobytes(),
+                RATE, ("ko", "en"))
+    [line], problem = asyncio.run(engines.run_tinyasr(clip, paced=True, engine=fake, make_gate=energy_gate))
+    assert problem is None and line["language"] == "en"
+    assert "ko" in marks and "en" in marks
+    assert line["first_partial"] >= 1.0  # reset when switching from ko to en at ~1.0 s
+
+
+def test_run_tinyasr_drops_unresolved_turn_without_inheriting_prior_language():
+    from nunchi_ears.tinyasr import Commit, Word
+
+    def on_finish(lang):
+        return [Commit(words=(Word("네", 0.0, 0.2),))]
+
+    # First turn resolves to ko; second turn always returns None from detect().
+    fake = FakeTinyASR(detect_seq=[("ko", 0.8), ("ko", 0.9), None, None], on_finish=on_finish)
+    audio = np.concatenate([tone(0.6, 200), silence(0.9), tone(0.6, 440), silence(0.9)])
+    clip = Clip((audio * 32767).astype("<i2").tobytes(), RATE, ("ko", "en"))
+    lines, problem = asyncio.run(engines.run_tinyasr(clip, paced=False, engine=fake, make_gate=energy_gate))
+    assert problem is None
+    assert len(lines) == 1 and lines[0]["language"] == "ko"
+    assert len(fake.sessions) == 1
+
+
+def test_run_tinyasr_resamples_48k_and_preserves_lines_on_native_error():
+    from nunchi_ears.tinyasr import Commit, Word
+
+    def on_finish(lang):
+        return [Commit(words=(Word("ok", 0.0, 0.2),))]
+
+    sr48 = 48000
+    t = np.arange(int(sr48 * 0.6)) / sr48
+    wave48 = 0.25 * np.sin(2 * np.pi * 200 * t).astype(np.float32)
+    sil48 = np.zeros(int(sr48 * 0.9), np.float32)
+    clip = Clip((np.concatenate([wave48, sil48]) * 32767).astype("<i2").tobytes(), sr48, ("en",))
+    fake = FakeTinyASR(languages=("en",), on_finish=on_finish)
+    [line], problem = asyncio.run(engines.run_tinyasr(clip, paced=False, engine=fake, make_gate=energy_gate))
+    assert problem is None and line["text"] == "ok"
+    assert line["end"] == pytest.approx(0.6, abs=0.15)
+    # Verify resampled sample count fed to TinyASR is ~16 kHz duration (~1.2 s including lookback/pad).
+    total_samples = sum(len(chunk) for chunk in fake.sessions[0].pushed)
+    assert int(0.8 * SR) <= total_samples <= int(1.6 * SR)
+
+    # Error mid-stream after first finished turn preserves turn 1 and closes session.
+    calls = {"n": 0}
+
+    def fail_second(lang, n, count):
+        calls["n"] += 1
+        if calls["n"] > 30:
+            from nunchi_ears.tinyasr import TinyASRError
+            raise TinyASRError("boom")
+        return []
+
+    audio16 = np.concatenate([tone(0.6, 200), silence(0.9), tone(0.6, 440), silence(0.9)])
+    clip16 = Clip((audio16 * 32767).astype("<i2").tobytes(), RATE, ("en",))
+    broken = FakeTinyASR(languages=("en",), on_push=fail_second, on_finish=on_finish)
+    lines, problem = asyncio.run(engines.run_tinyasr(clip16, paced=False, engine=broken, make_gate=energy_gate))
+    assert problem == "boom"
+    assert len(lines) == 1 and lines[0]["text"] == "ok"
+    assert all(s.closed for s in broken.sessions)
+
+
+def test_cli_run_tinyasr_metadata_offsets_no_keys_and_errors(dinner, monkeypatch, capsys):
+    seen = {}
+
+    async def fake_tiny(clip, paced=True, info=None):
+        seen["clip"], seen["paced"] = clip, paced
+        if info is not None:
+            info["startup_seconds"] = 0.42
+            info["provenance"] = {"revision": "abc"}
+        return [{"start": 0.5, "end": 1.2, "speaker": None, "language": "ko", "text": "네",
+                 "received": 1.8 if paced else None, "first_partial": 0.7 if paced else None}], None
+
+    monkeypatch.setattr(engines, "run_tinyasr", fake_tiny)
+    monkeypatch.setattr(engines, "run_cloud", lambda *a: pytest.fail("cloud must not be called"))
+    monkeypatch.delenv("SONIOX_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    out = dinner / "tiny.json"
+    bench.main(["run", str(dinner / "dinner.wav"), "--engine", "tinyasr", "--from", "1.0", "--to", "3.0",
+                "--languages", "ko,tr,en", "--out", str(out)])
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["engine"] == "tinyasr" and data["mode"] == "streaming" and data["paced"] is True
+    assert len(data["clip_sha256"]) == 64
+    assert data["from"] == 1.0 and data["to"] == 3.0 and data["sample_rate"] == SR
+    assert data["languages"] == ["ko", "tr", "en"] and data["terms"] == ["Yebin"]
+    assert data["startup_seconds"] == 0.42 and data["provenance"] == {"revision": "abc"}
+    assert "hardware" in data
+    line0 = data["lines"][0]
+    assert (line0["start"], line0["end"], line0["received"], line0["first_partial"]) == (1.5, 2.2, 2.8, 1.7)
+    with pytest.raises(SystemExit, match="exists"):
+        bench.main(["run", str(dinner / "dinner.wav"), "--engine", "tinyasr", "--out", str(out)])
+    with pytest.raises(SystemExit):
+        bench.parse_args(["run", "a.wav", "--engine", "tinyasr", "--out", "x", "--fast"])
+
+
+def test_cli_run_tinyasr_saves_partial_lines_on_problem(dinner, monkeypatch):
+    async def broken_tiny(clip, paced=True, info=None):
+        return [{"start": 0.1, "end": 0.5, "speaker": None, "language": "en", "text": "yes", "received": 1.0}], "crashed"
+
+    monkeypatch.setattr(engines, "run_tinyasr", broken_tiny)
+    out = dinner / "broken.json"
+    with pytest.raises(SystemExit, match="tinyasr stopped early: crashed"):
+        bench.main(["run", str(dinner / "dinner.wav"), "--engine", "tinyasr", "--out", str(out)])
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["problem"] == "crashed" and len(saved["lines"]) == 1
+
+
+def _tinyasr_cache_ready() -> bool:
+    from nunchi_ears import tinyasr
+    return ((tinyasr.CACHE / "lib" / "libtinyasr.dylib").is_file()
+            and (tinyasr.CACHE / "lib" / "libtinyasr.revision.json").is_file()
+            and all((tinyasr.CACHE / "models" / item["name"]).is_file()
+                    for item in tinyasr.PINS["models"]["files"]))
+
+
+@pytest.mark.slow
+def test_cli_run_tinyasr_real_models_smoke(tmp_path):
+    import shutil
+    import subprocess
+
+    if not _tinyasr_cache_ready() or not (shutil.which("say") and shutil.which("ffmpeg")):
+        pytest.skip("TinyASR cache or macOS say/ffmpeg not available")
+    aiff = tmp_path / "en.aiff"
+    wav = tmp_path / "en.wav"
+    subprocess.run(["say", "-v", "Samantha", "-o", str(aiff), "Hello, how are you today?"], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(aiff), "-ar", "16000", "-ac", "1",
+                    "-f", "wav", str(wav)], check=True)
+    with wave.open(str(wav), "rb") as handle:
+        pcm = handle.readframes(handle.getnframes())
+    write_wav(wav, np.concatenate([np.frombuffer(pcm, "<i2").astype(np.float32) / 32768.0, np.zeros(SR, np.float32)]))
+    out = tmp_path / "tiny.json"
+    bench.main(["run", str(wav), "--engine", "tinyasr", "--languages", "ko,tr,en", "--out", str(out)])
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["problem"] is None and data["mode"] == "streaming" and data["paced"] is True
+    assert data["startup_seconds"] >= 0 and data["provenance"]["api_version"] == 10
+    assert data["lines"] and any("hello" in item["text"].lower() for item in data["lines"])

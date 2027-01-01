@@ -504,3 +504,35 @@ def test_complete_review_still_provisional_when_sample_insufficient_and_no_pass_
     out = score.render_report(report)
     assert "provisional" in out and "97" in out and "95" in out
     assert "pass" not in out.lower()
+
+
+def test_lines_from_trace_captures_first_nonempty_partial():
+    line_entry = entry(1.0, 2.0, ("ko", "안녕하세요"), t=4.2)
+    line_entry["id"] = "7"
+    records = [
+        {"type": "segment", "id": "7", "final": False, "text": "   ", "t": 1.3},
+        {"type": "segment", "id": "7", "final": False, "text": "안녕", "t": 1.6},
+        {"type": "segment", "id": "7", "final": False, "text": "안녕하세", "t": 2.1},
+        {"type": "segment", "id": "7", "final": True, "text": "안녕하세요", "t": 4.2},
+        line_entry,
+    ]
+    [parsed] = score.lines_from_trace(records)
+    assert parsed["first_partial"] == 1.6
+    assert parsed["received"] == 4.2
+
+
+def test_lines_from_trace_omits_first_partial_when_missing_or_unpaced():
+    no_partial = entry(0.0, 1.0, ("en", "hi"), t=2.0)
+    no_partial["id"] = "1"
+    unpaced = entry(2.0, 1.0, ("en", "bye"))
+    unpaced["id"] = "2"
+    unpaced["t"] = None
+    records = [
+        {"type": "segment", "id": "2", "final": False, "text": "by", "t": None},
+        no_partial,
+        unpaced,
+    ]
+    parsed = score.lines_from_trace(records)
+    assert "first_partial" not in parsed[0]
+    assert "first_partial" not in parsed[1]
+    assert parsed[1]["received"] is None

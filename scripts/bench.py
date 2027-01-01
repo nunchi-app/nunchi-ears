@@ -17,15 +17,19 @@ the words that matter, separated by commas. Label a whole stretch of talk: score
 import argparse
 import asyncio
 import csv
+import hashlib
 import io
 import json
 import os
+import platform
+import subprocess
 from pathlib import Path
 
 import bench_engines as engines
 import bench_score as score
 
 CLOUD = {"soniox": (engines.Soniox, "SONIOX_API_KEY"), "deepgram": (engines.Deepgram, "DEEPGRAM_API_KEY")}
+TIME_KEYS = ("start", "end", "received", "first_partial")
 
 
 def _split(value: str) -> tuple[str, ...]:
@@ -41,7 +45,7 @@ def parse_args(argv=None) -> argparse.Namespace:
 
     run = commands.add_parser("run", help="run one engine on a recording")
     run.add_argument("wav")
-    run.add_argument("--engine", required=True, choices=["ears", *CLOUD])
+    run.add_argument("--engine", required=True, choices=["ears", "tinyasr", *CLOUD])
     run.add_argument("--out", required=True)
     run.add_argument("--from", dest="start", type=score.seconds, default=0.0, metavar="TIME")
     run.add_argument("--to", dest="end", type=score.seconds, metavar="TIME")
@@ -64,7 +68,7 @@ def parse_args(argv=None) -> argparse.Namespace:
 
     args = parser.parse_args(argv)
     if args.command == "run" and args.fast and args.engine != "ears":
-        parser.error("--fast is for ears only: a cloud stream runs in real time")
+        parser.error("--fast is for ears only: streaming engines run in real time")
     return args
 
 
@@ -112,19 +116,37 @@ def cloud_service(args, clip):
     return make(clip, key)
 
 
+def _hardware_info() -> dict:
+    cpu = platform.processor() or platform.machine()
+    try:
+        out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, check=True, timeout=2)
+        brand = out.stdout.decode("utf-8", "replace").strip()
+        if brand:
+            cpu = brand
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"os": platform.system(), "arch": platform.machine(), "cpu": cpu}
+
+
 def run(args):
     _must_be_new(args.out)
     clip = clip_for(args)
+    info: dict = {}
     if args.engine == "ears":
         work = engines.run_ears(clip, paced=not args.fast)
+    elif args.engine == "tinyasr":
+        work = engines.run_tinyasr(clip, paced=True, info=info)
     else:
         work = engines.run_cloud(cloud_service(args, clip), clip)
     pace = "" if args.fast else ", in real time"
     print(f"{args.engine}: {clip.duration / 60:.1f} min of audio{pace} ...", flush=True)
     lines, problem = asyncio.run(work)
-    result = {"engine": args.engine, "wav": Path(args.wav).name, "from": args.start,
-              "to": args.start + clip.duration, "languages": clip.languages, "terms": clip.terms,
-              "max_speakers": clip.max_speakers, "problem": problem,
+    result = {"engine": args.engine, "wav": Path(args.wav).name,
+              "clip_sha256": hashlib.sha256(clip.pcm).hexdigest(),
+              "from": args.start, "to": args.start + clip.duration, "sample_rate": clip.rate,
+              "languages": list(clip.languages), "terms": list(clip.terms),
+              "max_speakers": clip.max_speakers, "paced": not args.fast, "mode": "streaming",
+              "hardware": _hardware_info(), **info, "problem": problem,
               "lines": [_in_the_wav(line, args.start) for line in lines]}
     write_new(args.out, json.dumps(result, ensure_ascii=False, indent=1))
     print(f"wrote {len(lines)} lines to {args.out}")
@@ -134,8 +156,7 @@ def run(args):
 
 def _in_the_wav(line: dict, offset: float) -> dict:
     """Times counted from the start of the WAV instead of the start of the clip."""
-    return {**line, **{key: round(line[key] + offset, 3) for key in ("start", "end", "received")
-                       if line[key] is not None}}
+    return {**line, **{key: round(line[key] + offset, 3) for key in TIME_KEYS if line.get(key) is not None}}
 
 
 def labels(args):

@@ -72,14 +72,16 @@ bench review 2026-12-24_*.jsonl          # flagged and dropped lines, delays; on
 
 bench run dinner.wav --engine ears --from 10:00 --to 15:00 --out ears.json
 bench labels ears.json --out labels.tsv  # then correct this table by ear
+bench run dinner.wav --engine tinyasr --from 10:00 --to 15:00 --languages ko,tr,en --out tiny.json
 SONIOX_API_KEY=... bench run dinner.wav --engine soniox --from 10:00 --to 15:00 --out soniox.json --everyone-agreed
-bench score labels.tsv dinner.jsonl ears.json soniox.json --show
+bench score labels.tsv ears.json tiny.json --show
 ```
 
 - **`run`** plays the audio in real time, so it takes as long as the stretch you pick. Languages, word list and
   table size come from the recording. `soniox` needs `SONIOX_API_KEY`, `deepgram` needs `DEEPGRAM_API_KEY`; both get
   the options the phone would send, but not the scene text, which a recording does not hold. `ears` does not use
-  remembered voices; `--fast` runs it as fast as the Mac can, without delays.
+  remembered voices; `--fast` runs it as fast as the Mac can, without delays. `tinyasr` runs locally with no API key
+  or cloud consent; prepare the pinned library and models once with `scripts/build_tinyasr.sh`.
 - **`labels`** writes the lines of a run as a tab-separated table: `start`, `end`, `speaker`, `said`, `must_have`
   and the appended `language` column (guest language first when you score). Old five-column tables still read, with
   language evidence unavailable. Fix `said` and `speaker`, add rows for speech the engine missed, delete rows with no
@@ -120,6 +122,17 @@ is smaller than the proposed 100 turns and 30 short answers per language, scores
 sample only reports the proposed thresholds and never prints an automatic pass. The proposed thresholds (all
 unmeasured) are per-language language accuracy above 97 %, short-answer success above 95 %, wrong-side share no
 higher than the reference run, and no unexplained error increase.
+
+**Pinned TinyASR setup (Phase A comparison).** On Apple Silicon, `scripts/build_tinyasr.sh` builds the pinned
+upstream TinyASR C runtime (`src/nunchi_ears/tinyasr_pins.json`) and fetches/verifies `silero_vad.onnx`,
+`tinylid.bin`, `ko.tzf`, `tr-az.tzf` and `en-ru-uk.tzf` into the private cache `~/.cache/nunchi-ears/tinyasr`
+(outside the repository). Re-running the script verifies the cached files offline. No model weights or compiled
+binaries belong in Git, and the normal Whisper path never loads TinyASR.
+
+For a held-out comparison, keep audio, labels, review files and run outputs in a private directory outside both
+repositories. Create the held-out `labels.tsv` from audio alone before viewing either engine's output, run both
+engines on the same clip with identical bounds, language order (guest first), terms and real-time pacing, then score
+with `--review`. Use `labels` only for calibration.
 
 Any other engine can be scored too: write its lines in the format of a `run` file.
 

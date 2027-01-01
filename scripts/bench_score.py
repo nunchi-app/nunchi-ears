@@ -95,13 +95,28 @@ def read_records(path) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _first_partials(records) -> dict[str, float]:
+    """First nonempty partial arrival time per segment id."""
+    found: dict[str, float] = {}
+    for r in records:
+        if (r.get("type") == "segment" and r.get("final") is False
+                and r.get("id") is not None and r.get("t") is not None
+                and (r.get("text") or "").strip()):
+            found.setdefault(str(r["id"]), r["t"])
+    return found
+
+
 def lines_from_trace(records) -> list[dict]:
     """The lines nunchi-ears showed, from the `line` entries of a recording (`t` is when the line was sent)."""
+    partials = _first_partials(records)
     lines: list[dict] = []
     for r in records:
         if r.get("type") == "line":
+            first = partials.get(str(r["id"])) if r.get("id") is not None else None
+            extra = {"first_partial": first} if first is not None else {}
             lines += [{"start": r["start"], "end": r["end"], "speaker": r["speaker"], "language": piece["language"],
-                       "text": piece["text"], "received": r.get("t")} for piece in r["pieces"] if piece["dropped"] is None]
+                       "text": piece["text"], "received": r.get("t"), **extra}
+                      for piece in r["pieces"] if piece["dropped"] is None]
         elif r.get("type") == "speakers":  # a voice was remembered or forgotten: its earlier lines get the new label too
             for line in lines:
                 line["speaker"] = r["merge"].get(line["speaker"], line["speaker"])

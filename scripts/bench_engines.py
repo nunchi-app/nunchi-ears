@@ -6,11 +6,13 @@ line. Only finished lines are kept. Each engine returns `(lines, problem)`: a st
 
 import asyncio
 import json
+import time
 import wave
 from collections import Counter
 from dataclasses import dataclass, field
 from urllib.parse import urlencode
 
+import numpy as np
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
@@ -18,6 +20,7 @@ from bench_score import lines_from_trace
 
 FRAME_S = 0.1
 FINISH_S = 30.0  # wait this long for the last lines after the audio ends
+LID_CHECKPOINTS_S = (0.4, 1.0, 2.0, 5.0)
 SONIOX_URL = "wss://stt-rt.soniox.com/transcribe-websocket"
 DEEPGRAM_URL = "wss://api.deepgram.com/v1/listen"
 KEYTERM_MAX, KEYTERM_CHARS = 20, 300  # as in deepgram.ts
@@ -82,6 +85,226 @@ async def run_ears(clip: Clip, paced: bool = True, engine=None) -> tuple[list[di
     await _feed(clip, send, started, paced)
     await stream.finish()
     return lines_from_trace(records), None
+
+
+# --- TinyASR (local C API, single thread) ---------------------------------
+
+@dataclass
+class _TinyTurn:
+    buffer: list[np.ndarray] = field(default_factory=list)
+    pushed: int = 0
+    checkpoint: int = 0
+    session: object = None
+    language: str | None = None
+    committed: list = field(default_factory=list)
+    open_words: list = field(default_factory=list)
+    tail_words: list = field(default_factory=list)
+    first_partial: float | None = None
+
+    def clear_text(self):
+        self.committed.clear()
+        self.open_words.clear()
+        self.tail_words.clear()
+        self.first_partial = None
+
+    def close_session(self):
+        if self.session is not None:
+            session, self.session = self.session, None
+            session.close()
+
+
+class _TinyStreamer:
+    """Feeds one clip through Silero VAD, TinyLID and streaming TinyASR on the caller's thread."""
+
+    def __init__(self, tiny, clip: Clip, make_gate, paced: bool, started: float, clock, tiny_mod, vad_mod):
+        self._tiny = tiny
+        self._languages = tuple(code.strip().lower() for code in clip.languages)
+        self._terms = clip.terms
+        self._paced = paced
+        self._started = started
+        self._clock = clock
+        self._mod = tiny_mod
+        self._vad = vad_mod
+        self._gate = make_gate() if make_gate is not None else vad_mod.SileroGate(tiny.vad_path)
+        self._segmenter = vad_mod.Segmenter()
+        self._resampler = None
+        if clip.rate != tiny_mod.SAMPLE_RATE:
+            import soxr
+            self._resampler = soxr.ResampleStream(clip.rate, tiny_mod.SAMPLE_RATE, 1, dtype="float32")
+        self._pending = np.zeros(0, np.float32)
+        self._turn: _TinyTurn | None = None
+        self.lines: list[dict] = []
+
+    def feed_frame(self, frame: bytes):
+        samples = np.frombuffer(frame, "<i2").astype(np.float32) / 32768.0
+        if self._resampler is not None:
+            samples = self._resampler.resample_chunk(samples)
+        self._push_audio(samples)
+
+    def finish(self) -> list[dict]:
+        if self._resampler is not None:
+            self._push_audio(self._resampler.resample_chunk(np.zeros(0, np.float32), last=True))
+        for event in self._segmenter.flush():
+            self._on_event(event)
+        self.close()
+        return self.lines
+
+    def close(self):
+        if self._turn is not None:
+            self._turn.close_session()
+            self._turn = None
+
+    def _push_audio(self, samples: np.ndarray):
+        audio = np.concatenate([self._pending, samples]) if self._pending.size else samples
+        window_size = self._vad.WINDOW
+        count = len(audio) // window_size
+        for index in range(count):
+            offset = index * window_size
+            self._push_window(audio[offset:offset + window_size])
+        self._pending = audio[count * window_size:]
+
+    def _push_window(self, window: np.ndarray):
+        events = self._segmenter.push(window, self._gate(window))
+        for event in events:
+            self._on_event(event)
+        boundary = (self._vad.Started, self._vad.Ended)
+        if self._turn is not None and not any(isinstance(event, boundary) for event in events):
+            self._advance_active(window)
+
+    def _on_event(self, event):
+        if isinstance(event, self._vad.Started):
+            self._start_turn()
+        elif isinstance(event, self._vad.Ended):
+            self._end_turn(event.utterance)
+
+    def _start_turn(self):
+        initial = self._segmenter.audio()
+        turn = _TinyTurn(buffer=[initial] if initial.size else [])
+        self._turn = turn
+        if len(self._languages) == 1:
+            self._open_session(turn, self._languages[0])
+            self._push_new(turn, initial)
+
+    def _advance_active(self, window: np.ndarray):
+        turn = self._turn
+        turn.buffer.append(window)
+        if len(self._languages) > 1 and turn.checkpoint < len(LID_CHECKPOINTS_S):
+            if self._segmenter.speech_seconds >= LID_CHECKPOINTS_S[turn.checkpoint]:
+                turn.checkpoint += 1
+                self._detect_and_apply(turn, np.concatenate(turn.buffer), force_end=False)
+                return
+        if turn.session is not None:
+            self._push_new(turn, np.concatenate(turn.buffer))
+
+    def _detect_and_apply(self, turn: _TinyTurn, audio: np.ndarray, force_end: bool):
+        detected = self._tiny.detect(audio, self._languages)
+        if detected is not None and detected.language != turn.language:
+            self._switch_session(turn, detected.language, audio)
+        elif not force_end and turn.session is not None:
+            self._push_new(turn, audio)
+
+    def _open_session(self, turn: _TinyTurn, language: str):
+        session = self._tiny.session(language)
+        if self._terms:
+            session.set_context(title=" ".join(self._terms))
+        turn.session = session
+        turn.language = language
+        turn.pushed = 0
+        turn.clear_text()
+
+    def _switch_session(self, turn: _TinyTurn, language: str, audio: np.ndarray):
+        turn.close_session()
+        self._open_session(turn, language)
+        self._push_new(turn, audio)
+
+    def _push_new(self, turn: _TinyTurn, audio: np.ndarray):
+        if len(audio) <= turn.pushed:
+            return
+        chunk = audio[turn.pushed:]
+        turn.pushed = len(audio)
+        self._apply_events(turn, turn.session.push(chunk))
+
+    def _apply_events(self, turn: _TinyTurn, events):
+        for event in events:
+            if isinstance(event, self._mod.Commit):
+                turn.committed.extend(event.words)
+            elif isinstance(event, self._mod.Replace):
+                turn.committed = list(event.words)
+            elif isinstance(event, self._mod.Partial):
+                turn.open_words = list(event.open)
+                turn.tail_words = list(event.tail)
+        if self._paced and turn.first_partial is None:
+            draft = self._mod.render_words([*turn.committed, *turn.open_words, *turn.tail_words]).strip()
+            if draft:
+                turn.first_partial = self._clock() - self._started
+
+    def _end_turn(self, utterance):
+        turn, self._turn = self._turn, None
+        if turn is None:
+            return
+        try:
+            self._finalize_turn(turn, utterance)
+        finally:
+            turn.close_session()
+
+    def _finalize_turn(self, turn: _TinyTurn, utterance):
+        if len(self._languages) > 1:
+            self._detect_and_apply(turn, utterance.audio, force_end=True)
+        if turn.session is None:
+            return  # unresolved turn: never inherit a previous speaker's language
+        self._push_new(turn, utterance.audio)
+        self._apply_events(turn, turn.session.finish())
+        words = turn.committed or [*turn.open_words, *turn.tail_words]
+        text = self._mod.render_words(words).strip()
+        if not text:
+            return
+        line = {
+            "start": round(utterance.end_time - utterance.speech_seconds, 3),
+            "end": round(utterance.end_time, 3),
+            "speaker": None,
+            "language": turn.language,
+            "text": text,
+            "received": round(self._clock() - self._started, 3) if self._paced else None,
+        }
+        if self._paced and turn.first_partial is not None:
+            line["first_partial"] = round(turn.first_partial, 3)
+        self.lines.append(line)
+
+
+async def run_tinyasr(clip: Clip, paced: bool = True, engine=None, make_gate=None,
+                      info: dict | None = None) -> tuple[list[dict], str | None]:
+    """Run local TinyASR with Silero VAD and TinyLID on one thread; never touches the network."""
+    from nunchi_ears import tinyasr as tiny_mod
+    from nunchi_ears import vad as vad_mod
+
+    owned = engine is None
+    if owned:
+        boot_started = time.perf_counter()
+        tiny = tiny_mod.TinyASR(clip.languages)
+        if info is not None:
+            info["startup_seconds"] = round(time.perf_counter() - boot_started, 3)
+    else:
+        tiny = engine
+    if info is not None and hasattr(tiny, "provenance"):
+        info["provenance"] = tiny.provenance
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    streamer = _TinyStreamer(tiny, clip, make_gate, paced, started, loop.time, tiny_mod, vad_mod)
+    problem = None
+    try:
+        async def send(frame):
+            streamer.feed_frame(frame)
+
+        await _feed(clip, send, started, paced)
+        streamer.finish()
+    except tiny_mod.TinyASRError as exc:
+        problem = str(exc)
+    finally:
+        streamer.close()
+        if owned:
+            tiny.close()
+    return streamer.lines, problem
 
 
 # --- cloud -----------------------------------------------------------------
